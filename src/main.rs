@@ -669,6 +669,7 @@ impl Runtime {
             "add-slave" => Ok(self.action_add_slave(step, value)),
             "remove-slave" => Ok(self.action_remove_slave(step, value)),
             "discover" => self.action_discover(step, value).await,
+            "exclude" => self.action_exclude_flow(step, value).await,
             "exclude-add" | "exclude-remove" | "exclude-list" => self.action_exclude(action, step, value).await,
             _ => Err(format!("Неизвестное действие: {action}")),
         }
@@ -858,6 +859,110 @@ impl Runtime {
         }
         out.truncate(100);
         out
+    }
+
+    /// Единая кнопка «Исключения»: добавить из списка плагинов/настроек или убрать уже исключённое.
+    async fn action_exclude_flow(&self, step: &str, value: &str) -> Result<Value, String> {
+        let describe = |row: String, removed: bool| -> String {
+            log!("исключение {}: {row}", if removed { "убрано" } else { "добавлено" });
+            format!("{}: {row}. Действует сразу — и в автоцикле, и при переносе ключей.", if removed { "Убрано" } else { "Исключено" })
+        };
+        match step {
+            "" => {
+                let current = self.cfg.read().unwrap().exclude.clone();
+                let mut options: Vec<Value> = vec![json!({"value": "add", "label": "Добавить исключение…"})];
+                let mut plugins: Vec<&String> = current.plugins.iter().collect();
+                plugins.sort();
+                for id in plugins {
+                    if options.len() >= 100 {
+                        break;
+                    }
+                    options.push(json!({
+                        "value": format!("remove:plugin:{id}"),
+                        "label": option_label(format!("Убрать: Плагин · {id}"))
+                    }));
+                }
+                let mut settings: Vec<&String> = current.settings.iter().collect();
+                settings.sort();
+                for key in settings {
+                    if options.len() >= 100 {
+                        break;
+                    }
+                    let text = format!("Убрать: {} ({key})", fields::setting_label(key));
+                    options.push(json!({
+                        "value": format!("remove:setting:{key}"),
+                        "label": option_label(text)
+                    }));
+                }
+                let total = current.plugins.len() + current.settings.len();
+                let msg = if total == 0 {
+                    "Исключений пока нет. Добавить первое?"
+                } else {
+                    "Что сделать с исключениями?"
+                };
+                Ok(json!({
+                    "message": msg,
+                    "prompt": { "step": "pick", "type": "select", "label": "Исключения из синхронизации", "options": options }
+                }))
+            }
+            "pick" => {
+                let current = self.cfg.read().unwrap().exclude.clone();
+                if value == "add" {
+                    let options = self.exclude_add_options(&current);
+                    if options.is_empty() {
+                        return Ok(message("Все плагины и настройки уже исключены."));
+                    }
+                    return Ok(json!({
+                        "message": "Выберите из списка, что не синхронизировать.",
+                        "prompt": { "step": "add", "type": "select", "label": "Что не синхронизировать", "options": options }
+                    }));
+                }
+                let Some(rest) = value.strip_prefix("remove:") else {
+                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
+                };
+                let Some((kind, raw)) = rest.split_once(':') else {
+                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
+                };
+                let mut ex = current;
+                if !ex.remove(kind, raw) {
+                    return Ok(message("Такого исключения уже нет."));
+                }
+                let row = match kind {
+                    "plugin" => format!("плагин {raw}"),
+                    _ => format!("{} ({raw})", fields::setting_label(raw)),
+                };
+                if let Err(e) = store::save_exclude(&self.dir, &ex) {
+                    return Ok(message(&format!("Не удалось сохранить исключение: {}", clip(&e, 200))));
+                }
+                self.cfg.write().unwrap().exclude = ex;
+                Ok(message(&describe(row, true)))
+            }
+            "add" => {
+                let Some((kind, raw)) = value.split_once(':') else {
+                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
+                };
+                if !matches!(kind, "plugin" | "setting") {
+                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
+                }
+                let mut ex = self.cfg.read().unwrap().exclude.clone();
+                if ex.plugins.len() + ex.settings.len() >= 100 {
+                    return Ok(message("Список исключений уже полон (100)."));
+                }
+                if !ex.add(kind, raw) {
+                    return Ok(message("Уже исключено."));
+                }
+                let row = match kind {
+                    "plugin" => format!("плагин {raw}"),
+                    _ => format!("{} ({raw})", fields::setting_label(raw)),
+                };
+                if let Err(e) = store::save_exclude(&self.dir, &ex) {
+                    return Ok(message(&format!("Не удалось сохранить исключение: {}", clip(&e, 200))));
+                }
+                self.cfg.write().unwrap().exclude = ex;
+                Ok(message(&describe(row, false)))
+            }
+            _ => Ok(message("Сессия выбора устарела — нажмите «Исключения» ещё раз.")),
+        }
     }
 
     async fn action_exclude(&self, action: &str, step: &str, value: &str) -> Result<Value, String> {
