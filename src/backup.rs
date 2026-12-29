@@ -347,9 +347,9 @@ mod tests {
         let ex = Exclude::from_settings(
             json!({
                 "exclude": [
-                    {"kind": "Настройка", "value": "city"},
-                    {"kind": "Настройка", "value": "night.from"},
-                    {"kind": "Настройка", "value": "openai_key"}
+                    {"what": "setting:city"},
+                    {"what": "setting:night.from"},
+                    {"what": "setting:openai_key"}
                 ]
             })
             .as_object()

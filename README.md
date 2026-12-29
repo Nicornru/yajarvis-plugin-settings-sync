@@ -97,8 +97,7 @@ python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7,android-arm64
   `radio`): пропускается и в автоцикле, и в «Перенести ключи» — остаётся как
   на слейве. Верхний ключ (`night`, `vpn`, `memory`) исключает всё вложенное.
 
-Исключения сохраняются вместе с настройками плагина (кнопка «Сохранить»);
-старый формат строк `{kind, value}` из таблицы 1.1.0 подхватывается как legacy.
+Исключения сохраняются вместе с настройками плагина (кнопка «Сохранить»).
 
 ## Разработка
 
@@ -107,9 +106,9 @@ python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7,android-arm64
 - `src/profiles.rs` — характеры (поиск по id/имени, payload, сравнение).
 - `src/plugins.rs` — матрица пушей плагинов, патч настроек с паролями, zip пакета.
 - `src/backup.rs` — разбор бэкапа, merge ключей, минимальный backup-zip.
-- `src/store.rs` — `slaves.json`, кеш `applied.json` (память), legacy `exclude.json`.
+- `src/store.rs` — `slaves.json` и кеш `applied.json` (память).
 - `src/discover.rs` — mDNS-поиск колонок Jarvis в локальной сети.
 - `tools/smoke.py` — интеграционный смоук: бинарник + фейковая колонка по HTTP
   (добавление слейва, синк, идемпотентность, ключи). Запуск: `python3 tools/smoke.py`.
 
-Проверено: 26 юнит-тестов, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.
+Проверено: 25 юнит-тестов, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.

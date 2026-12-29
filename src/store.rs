@@ -1,4 +1,4 @@
-//! Файлы в каталоге данных плагина (cwd): список слейвов с паролями и кеш применённого.
+//! Файлы в каталоге данных плагина (cwd): список слейвов с паролями и кеш памяти.
 use crate::api::Slave;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -47,24 +47,6 @@ pub fn save_slaves(dir: &Path, slaves: &[Slave]) -> Result<(), String> {
     write_private(&dir.join("slaves.json"), &bytes)
 }
 
-/// Исключения из синхронизации: свой файл, чтобы кнопки-списки могли их менять.
-/// При первом запуске после обновления подхватываем строки из старой таблицы settings.
-pub fn load_exclude(dir: &Path, settings: &serde_json::Map<String, Value>) -> crate::fields::Exclude {
-    if let Ok(bytes) = std::fs::read(dir.join("exclude.json")) {
-        if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&bytes) {
-            return crate::fields::Exclude::from_rows(&rows);
-        }
-    }
-    let ex = crate::fields::Exclude::from_settings(settings);
-    let _ = save_exclude(dir, &ex);
-    ex
-}
-
-pub fn save_exclude(dir: &Path, ex: &crate::fields::Exclude) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&ex.rows()).map_err(|e| e.to_string())?;
-    write_private(&dir.join("exclude.json"), &bytes)
-}
-
 fn cache_path(dir: &Path) -> PathBuf {
     dir.join("applied.json")
 }
@@ -90,22 +72,3 @@ pub fn save_applied(dir: &Path, applied: &HashMap<String, Value>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn exclude_migrates_from_old_settings_and_persists() {
-        let dir = std::env::temp_dir().join(format!("settings-sync-store-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = serde_json::json!({"exclude": [{"kind": "Плагин", "value": "weather"}]});
-        let ex = super::load_exclude(&dir, old.as_object().unwrap());
-        assert!(ex.skips_plugin("weather"));
-        let mut ex2 = ex.clone();
-        assert!(ex2.add("setting", "city"));
-        super::save_exclude(&dir, &ex2).unwrap();
-        let loaded = super::load_exclude(&dir, old.as_object().unwrap());
-        assert!(loaded.skips_plugin("weather"));
-        assert!(loaded.skips("city"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

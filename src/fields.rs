@@ -15,27 +15,6 @@ fn norm(s: &str) -> String {
 }
 
 impl Exclude {
-    pub fn from_rows(rows: &[Value]) -> Self {
-        let mut ex = Self::default();
-        for row in rows {
-            let kind = norm(row.get("kind").and_then(Value::as_str).unwrap_or(""));
-            let value = norm(row.get("value").and_then(Value::as_str).unwrap_or(""));
-            if value.is_empty() {
-                continue;
-            }
-            match kind.as_str() {
-                "плагин" | "plugin" => {
-                    ex.plugins.insert(value);
-                }
-                "настройка" | "setting" => {
-                    ex.settings.insert(value);
-                }
-                _ => {}
-            }
-        }
-        ex
-    }
-
     pub fn from_settings(s: &Map<String, Value>) -> Self {
         let mut ex = Self::default();
         for row in s.get("exclude").and_then(Value::as_array).into_iter().flatten() {
@@ -43,11 +22,6 @@ impl Exclude {
                 if let Some((kind, value)) = what.split_once(':') {
                     ex.add(kind, value);
                 }
-            } else if let Some(rows) = row.as_object() {
-                // старая таблица kind/value (до 1.2.1)
-                let kind = rows.get("kind").and_then(Value::as_str).unwrap_or("");
-                let value = rows.get("value").and_then(Value::as_str).unwrap_or("");
-                ex.add(kind, value);
             }
         }
         ex
@@ -63,31 +37,6 @@ impl Exclude {
             "настройка" | "setting" => self.settings.insert(v),
             _ => false,
         }
-    }
-
-    pub fn remove(&mut self, kind: &str, value: &str) -> bool {
-        let v = norm(value);
-        match norm(kind).as_str() {
-            "плагин" | "plugin" => self.plugins.remove(&v),
-            "настройка" | "setting" => self.settings.remove(&v),
-            _ => false,
-        }
-    }
-
-    /// Канонические строки для таблицы `exclude` в настройках плагина.
-    pub fn rows(&self) -> Vec<Value> {
-        let mut plugins: Vec<&String> = self.plugins.iter().collect();
-        plugins.sort();
-        let mut settings: Vec<&String> = self.settings.iter().collect();
-        settings.sort();
-        let mut out = Vec::with_capacity(plugins.len() + settings.len());
-        for id in plugins {
-            out.push(json!({"kind": "Плагин", "value": id}));
-        }
-        for key in settings {
-            out.push(json!({"kind": "Настройка", "value": key}));
-        }
-        out
     }
 
     pub fn skips_plugin(&self, id: &str) -> bool {
@@ -553,13 +502,13 @@ mod tests {
         let ex = Exclude::from_settings(
             json!({
                 "exclude": [
-                    {"kind": "Плагин", "value": " Weather "},
-                    {"kind": "Настройка", "value": "CITY"},
-                    {"kind": "Настройка", "value": "night.from"},
-                    {"kind": "Настройка", "value": "vpn.openai"},
-                    {"kind": "Настройка", "value": "home_use.yandex"},
-                    {"kind": "Настройка", "value": "memory"},
-                    {"kind": "Настройка", "value": "radio_off"},
+                    {"what": "plugin: Weather "},
+                    {"what": "setting:CITY"},
+                    {"what": "setting:night.from"},
+                    {"what": "setting:vpn.openai"},
+                    {"what": "setting:home_use.yandex"},
+                    {"what": "setting:memory"},
+                    {"what": "setting:radio_off"},
                 ]
             })
             .as_object()
@@ -581,7 +530,7 @@ mod tests {
         assert!(core.get("end_chime").is_some());
 
         // верхний ключ исключает всё вложенное
-        let ex = Exclude::from_settings(json!({"exclude": [{"kind": "setting", "value": "night"}]}).as_object().unwrap());
+        let ex = Exclude::from_settings(json!({"exclude": [{"what": "setting:night"}]}).as_object().unwrap());
         assert!(ex.skips("night.from"));
         let p = build_patch(&master(), &slave_state(), true, true, None, &ex);
         assert!(p.core.get("night").is_none());
@@ -593,16 +542,8 @@ mod tests {
         assert!(ex.add("plugin", "Weather"));
         assert!(ex.add("setting", "City"));
         assert!(!ex.add("plugin", " weather "));
-        assert_eq!(
-            ex.rows(),
-            vec![
-                json!({"kind": "Плагин", "value": "weather"}),
-                json!({"kind": "Настройка", "value": "city"})
-            ]
-        );
-        assert!(ex.remove("plugin", "WEATHER"));
-        assert!(!ex.remove("plugin", "weather"));
-        assert!(!ex.remove("setting", "nope"));
+        assert!(ex.skips_plugin("weather"));
+        assert!(ex.skips("city"));
 
         let choices = setting_choices(&json!({
             "vpn": {"openai": true, "anthropic": false},
@@ -614,12 +555,11 @@ mod tests {
         assert_eq!(setting_label("CITY"), "Город");
         assert_eq!(setting_label("custom_unknown"), "custom_unknown");
 
-        // новая таблица Настроек: {what: "plugin:<id>" | "setting:<key>"} + legacy kind/value
+        // таблица Настроек: {what: "plugin:<id>" | "setting:<key>"}
         let ex = Exclude::from_settings(
             json!({"exclude": [
                 {"what": "plugin:weather"},
                 {"what": "setting:night.from"},
-                {"kind": "Настройка", "value": "city"},
                 {"what": "мусор"}
             ]})
             .as_object()
@@ -627,7 +567,6 @@ mod tests {
         );
         assert!(ex.skips_plugin("weather"));
         assert!(ex.skips("night.from"));
-        assert!(ex.skips("city"));
     }
 
     #[test]

@@ -712,8 +712,6 @@ impl Runtime {
             "add-slave" => Ok(self.action_add_slave(step, value)),
             "remove-slave" => Ok(self.action_remove_slave(step, value)),
             "discover" => self.action_discover(step, value).await,
-            "exclude" => self.action_exclude_flow(step, value).await,
-            "exclude-add" | "exclude-remove" | "exclude-list" => self.action_exclude(action, step, value).await,
             _ => Err(format!("Неизвестное действие: {action}")),
         }
     }
@@ -819,30 +817,7 @@ impl Runtime {
         }
     }
 
-    fn exclude_summary(ex: &fields::Exclude) -> String {
-        let mut parts = Vec::new();
-        let mut plugins: Vec<&String> = ex.plugins.iter().collect();
-        plugins.sort();
-        for id in plugins {
-            parts.push(format!("плагин {id}"));
-        }
-        let mut settings: Vec<&String> = ex.settings.iter().collect();
-        settings.sort();
-        for key in settings {
-            parts.push(format!("{} ({key})", fields::setting_label(key)));
-        }
-        if parts.is_empty() {
-            "Исключений нет — синхронизируется всё переносимое.".into()
-        } else {
-            format!("Исключения ({}): {}", parts.len(), parts.join("; "))
-        }
-    }
-
-    fn exclude_add_options(&self, current: &fields::Exclude) -> Vec<Value> {
-        self.exclude_options(current, 100)
-    }
-
-    fn exclude_options(&self, current: &fields::Exclude, limit: usize) -> Vec<Value> {
+    fn exclude_options(&self) -> Vec<Value> {
         let mut out = Vec::new();
         let mut plugins: Vec<(String, String)> = Vec::new();
         if let Some(root) = self.data_root.as_deref() {
@@ -851,10 +826,7 @@ impl Runtime {
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             if let Some(Value::Object(entries)) = parsed {
                 for (id, st) in &entries {
-                    if id == "settings-sync"
-                        || st.get("removed").and_then(Value::as_bool) == Some(true)
-                        || current.skips_plugin(id)
-                    {
+                    if id == "settings-sync" || st.get("removed").and_then(Value::as_bool) == Some(true) {
                         continue;
                     }
                     let name = std::fs::read(root.join("plugins").join(id).join("plugin.json"))
@@ -878,19 +850,16 @@ impl Runtime {
         }
         let master = self.read_master_settings().unwrap_or(Value::Null);
         for (key, label) in fields::setting_choices(&master) {
-            if current.skips(&key) {
-                continue;
-            }
             let text = format!("Настройка · {label} ({key})");
             out.push(json!({"value": format!("setting:{key}"), "label": option_label(text)}));
         }
-        out.truncate(limit);
+        out.truncate(500);
         out
     }
 
     /// live_page: динамические варианты для select внутри таблицы `exclude` в «Настройках».
     fn page_render(&self, params: &Value) -> Value {
-        let mut options = self.exclude_options(&fields::Exclude::default(), 500);
+        let mut options = self.exclude_options();
         let mut have: HashSet<String> =
             options.iter().filter_map(|o| o.get("value").and_then(Value::as_str).map(str::to_owned)).collect();
         if let Some(rows) = params.get("values").and_then(|v| v.get("exclude")).and_then(Value::as_array) {
@@ -908,191 +877,6 @@ impl Runtime {
             }
         }
         json!({"fields": {"exclude": {"fields": {"what": {"options": options}}}}})
-    }
-
-    fn exclude_remove_options(current: &fields::Exclude) -> Vec<Value> {
-        let mut out = Vec::new();
-        let mut plugins: Vec<&String> = current.plugins.iter().collect();
-        plugins.sort();
-        for id in plugins {
-            out.push(json!({
-                "value": format!("plugin:{id}"),
-                "label": option_label(format!("Плагин · {id}"))
-            }));
-        }
-        let mut settings: Vec<&String> = current.settings.iter().collect();
-        settings.sort();
-        for key in settings {
-            let text = format!("Настройка · {} ({key})", fields::setting_label(key));
-            out.push(json!({"value": format!("setting:{key}"), "label": option_label(text)}));
-        }
-        out.truncate(100);
-        out
-    }
-
-    /// Единая кнопка «Исключения»: добавить из списка плагинов/настроек или убрать уже исключённое.
-    async fn action_exclude_flow(&self, step: &str, value: &str) -> Result<Value, String> {
-        let describe = |row: String, removed: bool| -> String {
-            log!("исключение {}: {row}", if removed { "убрано" } else { "добавлено" });
-            format!("{}: {row}. Действует сразу — и в автоцикле, и при переносе ключей.", if removed { "Убрано" } else { "Исключено" })
-        };
-        match step {
-            "" => {
-                let current = self.cfg.read().unwrap().exclude.clone();
-                let mut options: Vec<Value> = vec![json!({"value": "add", "label": "Добавить исключение…"})];
-                let mut plugins: Vec<&String> = current.plugins.iter().collect();
-                plugins.sort();
-                for id in plugins {
-                    if options.len() >= 100 {
-                        break;
-                    }
-                    options.push(json!({
-                        "value": format!("remove:plugin:{id}"),
-                        "label": option_label(format!("Убрать: Плагин · {id}"))
-                    }));
-                }
-                let mut settings: Vec<&String> = current.settings.iter().collect();
-                settings.sort();
-                for key in settings {
-                    if options.len() >= 100 {
-                        break;
-                    }
-                    let text = format!("Убрать: {} ({key})", fields::setting_label(key));
-                    options.push(json!({
-                        "value": format!("remove:setting:{key}"),
-                        "label": option_label(text)
-                    }));
-                }
-                let total = current.plugins.len() + current.settings.len();
-                let msg = if total == 0 {
-                    "Исключений пока нет. Добавить первое?"
-                } else {
-                    "Что сделать с исключениями?"
-                };
-                Ok(json!({
-                    "message": msg,
-                    "prompt": { "step": "pick", "type": "select", "label": "Исключения из синхронизации", "options": options }
-                }))
-            }
-            "pick" => {
-                let current = self.cfg.read().unwrap().exclude.clone();
-                if value == "add" {
-                    let options = self.exclude_add_options(&current);
-                    if options.is_empty() {
-                        return Ok(message("Все плагины и настройки уже исключены."));
-                    }
-                    return Ok(json!({
-                        "message": "Выберите из списка, что не синхронизировать.",
-                        "prompt": { "step": "add", "type": "select", "label": "Что не синхронизировать", "options": options }
-                    }));
-                }
-                let Some(rest) = value.strip_prefix("remove:") else {
-                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
-                };
-                let Some((kind, raw)) = rest.split_once(':') else {
-                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
-                };
-                let mut ex = current;
-                if !ex.remove(kind, raw) {
-                    return Ok(message("Такого исключения уже нет."));
-                }
-                let row = match kind {
-                    "plugin" => format!("плагин {raw}"),
-                    _ => format!("{} ({raw})", fields::setting_label(raw)),
-                };
-                if let Err(e) = store::save_exclude(&self.dir, &ex) {
-                    return Ok(message(&format!("Не удалось сохранить исключение: {}", clip(&e, 200))));
-                }
-                self.cfg.write().unwrap().exclude = ex;
-                Ok(message(&describe(row, true)))
-            }
-            "add" => {
-                let Some((kind, raw)) = value.split_once(':') else {
-                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
-                };
-                if !matches!(kind, "plugin" | "setting") {
-                    return Ok(message("Непонятный выбор — нажмите «Исключения» ещё раз."));
-                }
-                let mut ex = self.cfg.read().unwrap().exclude.clone();
-                if ex.plugins.len() + ex.settings.len() >= 100 {
-                    return Ok(message("Список исключений уже полон (100)."));
-                }
-                if !ex.add(kind, raw) {
-                    return Ok(message("Уже исключено."));
-                }
-                let row = match kind {
-                    "plugin" => format!("плагин {raw}"),
-                    _ => format!("{} ({raw})", fields::setting_label(raw)),
-                };
-                if let Err(e) = store::save_exclude(&self.dir, &ex) {
-                    return Ok(message(&format!("Не удалось сохранить исключение: {}", clip(&e, 200))));
-                }
-                self.cfg.write().unwrap().exclude = ex;
-                Ok(message(&describe(row, false)))
-            }
-            _ => Ok(message("Сессия выбора устарела — нажмите «Исключения» ещё раз.")),
-        }
-    }
-
-    async fn action_exclude(&self, action: &str, step: &str, value: &str) -> Result<Value, String> {
-        if action == "exclude-list" {
-            let ex = self.cfg.read().unwrap().exclude.clone();
-            return Ok(message(&Self::exclude_summary(&ex)));
-        }
-        let removing = action == "exclude-remove";
-        if step == "pick" {
-            let Some((kind, raw)) = value.split_once(':') else {
-                return Ok(message("Непонятный выбор — начните заново."));
-            };
-            if !matches!(kind, "plugin" | "setting") {
-                return Ok(message("Непонятный выбор — начните заново."));
-            }
-            let mut ex = self.cfg.read().unwrap().exclude.clone();
-            if !removing && ex.plugins.len() + ex.settings.len() >= 100 {
-                return Ok(message("Список исключений уже полон (100)."));
-            }
-            let changed = if removing { ex.remove(kind, raw) } else { ex.add(kind, raw) };
-            let title = if removing { "Убрано" } else { "Добавлено" };
-            let row = match kind {
-                "plugin" => format!("плагин {raw}"),
-                _ => format!("{} ({raw})", fields::setting_label(raw)),
-            };
-            if !changed {
-                return Ok(message(&format!("{title}: {row} — уже было.")));
-            }
-            return Ok(match store::save_exclude(&self.dir, &ex) {
-                Ok(()) => {
-                    self.cfg.write().unwrap().exclude = ex;
-                    log!("исключение {}: {row}", if removing { "убрано" } else { "добавлено" });
-                    message(&format!(
-                        "{title}: {row}. Действует сразу — и в автоцикле, и при переносе ключей."
-                    ))
-                }
-                Err(e) => message(&format!("Не удалось сохранить исключение: {}", clip(&e, 200))),
-            });
-        }
-        if step.is_empty() {
-            let current = self.cfg.read().unwrap().exclude.clone();
-            let options = if removing { Self::exclude_remove_options(&current) } else { self.exclude_add_options(&current) };
-            if options.is_empty() {
-                let text = if removing {
-                    Self::exclude_summary(&current)
-                } else {
-                    "Все плагины и настройки уже исключены.".into()
-                };
-                return Ok(message(&text));
-            }
-            let (msg, label) = if removing {
-                ("Выберите, что вернуть в синхронизацию.", "Что вернуть")
-            } else {
-                ("Выберите из списка, что не синхронизировать.", "Что не синхронизировать")
-            };
-            return Ok(json!({
-                "message": msg,
-                "prompt": { "step": "pick", "type": "select", "label": label, "options": options }
-            }));
-        }
-        Ok(message("Неизвестный шаг — начните заново."))
     }
 
     fn action_add_slave(&self, step: &str, value: &str) -> Value {

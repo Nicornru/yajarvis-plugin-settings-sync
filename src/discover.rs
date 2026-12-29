@@ -4,7 +4,6 @@
 //! unicast'ом прямо на него (legacy-режим mDNS в mdns.rs ядра).
 use std::collections::HashMap;
 use std::net::{IpAddr, UdpSocket};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const MDNS_ADDR: &str = "224.0.0.251:5353";
