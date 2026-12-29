@@ -96,6 +96,33 @@ pub fn decide(
     }
 }
 
+/// Плагин из GitHub (community или official): ставит сам слейв из релиза, чтобы
+/// ядро проверило SHA256SUMS. `upload` для таких не используем.
+pub fn remote_step(
+    kind: &str,
+    master_version: &str,
+    installed_version: Option<&str>,
+    slave_source: &str,
+    master_source: &str,
+    official: bool,
+    fork: bool,
+) -> Step {
+    let outdated = match installed_version {
+        None => true,
+        Some(v) => is_newer(master_version, v),
+    };
+    let switch_source = installed_version == Some(master_version)
+        && !master_source.is_empty()
+        && !slave_source.eq_ignore_ascii_case(master_source);
+    if !(outdated || switch_source) {
+        return Step::Nothing;
+    }
+    if fork && official && kind == "rust" {
+        return Step::Manual("официальный плагин, колонка-форк — не трогаю");
+    }
+    Step::Catalog { update: false }
+}
+
 /// Патч настроек плагина: только изменённое, пароли — по совпадению маски хвоста.
 /// `defs` — settings[] из plugin.json мастера, `master_settings` — settings из plugins.json мастера,
 /// `slave_values` — values из GET /api/plugins слейва (слейв-пароли замаскированы).
@@ -207,6 +234,35 @@ mod tests {
         assert_eq!(mask_password("12345678"), "•••");
         assert_eq!(mask_password("123456789"), "•••6789");
         assert_eq!(mask_password("sk-abcdef123456"), "•••3456");
+    }
+
+    #[test]
+    fn remote_plugins_install_from_github_even_on_same_arch() {
+        // отсутствует или старее — каталог, даже если arch совпадает
+        assert_eq!(
+            remote_step("rust", "0.3.5", None, "", "xpoh697/yajarvis-plugin-music-assistant", false, false),
+            Step::Catalog { update: false }
+        );
+        assert_eq!(
+            remote_step("lua", "1.1.0", Some("1.0.0"), "justvladcreate/yajarvis-plugin-deepseek", "justvladcreate/yajarvis-plugin-deepseek", false, false),
+            Step::Catalog { update: false }
+        );
+        // та же версия, но на слейве файловая установка — переставляем из GitHub ради проверки
+        assert_eq!(
+            remote_step("rust", "0.3.5", Some("0.3.5"), "file", "xpoh697/yajarvis-plugin-music-assistant", false, false),
+            Step::Catalog { update: false }
+        );
+        // уже из того же репозитория и версия не старее — ничего
+        assert_eq!(
+            remote_step("rust", "0.3.5", Some("0.3.5"), "xpoh697/yajarvis-plugin-music-assistant", "xpoh697/yajarvis-plugin-music-assistant", false, false),
+            Step::Nothing
+        );
+        assert_eq!(
+            remote_step("rust", "0.3.5", Some("0.3.6"), "xpoh697/yajarvis-plugin-music-assistant", "xpoh697/yajarvis-plugin-music-assistant", false, false),
+            Step::Nothing
+        );
+        // официальный Rust на форке не трогаем
+        assert!(matches!(remote_step("rust", "1.0.0", None, "", "newfpv/YaJarvis", true, true), Step::Manual(_)));
     }
 
     #[test]

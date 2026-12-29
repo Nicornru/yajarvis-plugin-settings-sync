@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Проверяет ELF и упаковывает плагин под arm64 и armv7.
+"""Проверяет ELF и упаковывает плагин под arm64, armv7 и android-arm64 (Станция 1).
 
-Запуск из каталога settings-sync после сборки обоих таргетов:
+Запуск из каталога settings-sync после сборки всех таргетов:
     cargo build --release --target aarch64-unknown-linux-musl
     cargo build --release --target armv7-unknown-linux-musleabihf
+    cargo build --release --target aarch64-linux-android   # NDK clang, см. README
     python3 tools/package.py
 """
 
@@ -17,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARCHES = [
     ("arm64", "aarch64-unknown-linux-musl", 183),
     ("armv7", "armv7-unknown-linux-musleabihf", 40),
+    ("android-arm64", "aarch64-linux-android", 183),
 ]
 
 with open(os.path.join(ROOT, "plugin.json"), encoding="utf-8") as f:

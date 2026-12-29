@@ -504,9 +504,21 @@ impl Runtime {
             let repo = plugins::catalog_repo(official, source);
             let slave_entry = installed.get(id);
             let installed_ver = slave_entry.and_then(|e| e.get("version")).and_then(Value::as_str);
-            let step = plugins::decide(kind, arch, version, installed_ver, slave_arch, fork);
+            let slave_source = slave_entry.and_then(|e| e.get("source")).and_then(Value::as_str).unwrap_or("");
+            let remote = official || !repo.is_empty();
+            let outdated = match installed_ver {
+                None => true,
+                Some(v) => plugins::is_newer(version, v),
+            };
+            let step = if remote {
+                plugins::remote_step(kind, version, installed_ver, slave_source, source, official, fork)
+            } else {
+                plugins::decide(kind, arch, version, installed_ver, slave_arch, fork)
+            };
             if step != plugins::Step::Nothing {
-                log!("плагин {id}: kind={kind} arch={arch}/{slave_arch} repo={repo:?} -> {step:?}");
+                log!(
+                    "плагин {id}: kind={kind} arch={arch}/{slave_arch} repo={repo:?} src={slave_source:?} -> {step:?}"
+                );
             }
             let master_enabled = st.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let mut freshly = false;
@@ -535,12 +547,44 @@ impl Runtime {
                 },
                 plugins::Step::Catalog { update } => match catalog_with_consent(c, id, &repo, update).await {
                     Ok(resp) => {
-                        notes.push(format!("плагин {id} (каталог)"));
+                        let got = resp
+                            .get("plugin")
+                            .and_then(|p| p.get("version"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !got.is_empty() && plugins::is_newer(version, got) {
+                            errors.push(format!(
+                                "плагин {id}: на GitHub {got}, на мастере {version} — версия мастера новее релиза"
+                            ));
+                        } else {
+                            notes.push(format!("плагин {id} (каталог)"));
+                        }
                         freshly = resp.get("changed").and_then(Value::as_bool).unwrap_or(true);
                     }
+                    Err(e) if remote && !outdated => {
+                        // Переход с файловой установки на GitHub не вышел (например, нестандартные
+                        // имена ассетов релиза) — плагин уже стоит и работает, не шумим ошибкой.
+                        log!("плагин {id}: GitHub-релиз не подошёл ({}), оставляю как есть", clip(&e, 120));
+                    }
+                    Err(e) if kind == "lua" || arch == slave_arch => {
+                        match plugins::build_plugin_zip(&dir) {
+                            Ok(zip) => match upload_with_consent(c, &zip).await {
+                                Ok(resp) => {
+                                    notes.push(format!("плагин {id} (upload)"));
+                                    freshly = resp.get("changed").and_then(Value::as_bool).unwrap_or(true);
+                                }
+                                Err(e2) => errors.push(format!(
+                                    "плагин {id}: GitHub — {}, upload — {}",
+                                    clip(&e, 50),
+                                    clip(&e2, 50)
+                                )),
+                            },
+                            Err(e2) => errors.push(format!("плагин {id}: архив — {}", clip(&e2, 60))),
+                        }
+                    }
                     Err(e) => errors.push(format!(
-                        "плагин {id}: нет в каталоге или ошибка ({}) — поставьте вручную",
-                        clip(&e, 50)
+                        "плагин {id}: GitHub/каталог — {} — поставьте вручную",
+                        clip(&e, 60)
                     )),
                 },
                 plugins::Step::Manual(why) => errors.push(format!("плагин {id}: {why}")),

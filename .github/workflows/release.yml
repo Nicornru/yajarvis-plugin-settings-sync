@@ -16,7 +16,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf
+          targets: aarch64-unknown-linux-musl,armv7-unknown-linux-musleabihf,aarch64-linux-android
 
       - name: Test
         run: cargo test --locked
@@ -25,6 +25,18 @@ jobs:
         run: |
           cargo build --release --locked --target aarch64-unknown-linux-musl
           cargo build --release --locked --target armv7-unknown-linux-musleabihf
+
+      - name: Build android-arm64 (Station 1)
+        run: |
+          ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$ndk" ]; then ndk=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -n 1); fi
+          test -n "$ndk"
+          clang=$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -n 1)/aarch64-linux-android23-clang
+          test -x "$clang"
+          export CC_aarch64_linux_android="$clang"
+          export AR_aarch64_linux_android="$(dirname "$clang")/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$clang"
+          cargo build --release --locked --target aarch64-linux-android
 
       - name: Package
         run: python3 tools/package.py
@@ -35,6 +47,7 @@ jobs:
           path: |
             dist/jarvis-plugin-arm64.zip
             dist/jarvis-plugin-armv7.zip
+            dist/jarvis-plugin-android-arm64.zip
             dist/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -43,5 +56,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            dist/jarvis-plugin-arm64.zip dist/jarvis-plugin-armv7.zip dist/SHA256SUMS \
+            dist/jarvis-plugin-arm64.zip dist/jarvis-plugin-armv7.zip dist/jarvis-plugin-android-arm64.zip dist/SHA256SUMS \
             --title "${GITHUB_REF_NAME}" --generate-notes

@@ -54,7 +54,12 @@ rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
 cargo test
 cargo build --release --target aarch64-unknown-linux-musl
 cargo build --release --target armv7-unknown-linux-musleabihf
-python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7}.zip
+# Станция 1 (Android): NDK clang r25+
+ndk=/opt/android-ndk-r25c; clang=$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang
+CC_aarch64_linux_android=$clang AR_aarch64_linux_android=$(dirname $clang)/llvm-ar \
+  CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$clang \
+  cargo build --release --target aarch64-linux-android
+python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7,android-arm64}.zip + dist/SHA256SUMS
 ```
 
 Автоустановка через API панели (пароль панели читается из файла):
@@ -63,6 +68,12 @@ python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7}.zip
 
 Настройки плагина: интервал в минутах (5–1440, по умолчанию 15) и тумблеры
 групп (общие / характеры / плагины / сеть).
+
+Плагины, у которых на мастере указан GitHub-репозиторий (`source`), ставятся
+на слейв **самим слейвом из релиза GitHub** (`POST /api/plugins/install` с repo;
+на 0.11.9+ — с подтверждением consent), поэтому ядро проверяет SHA256SUMS и
+помечает плагин «проверен SHA256SUMS». Копирование zip'ом (upload) остаётся
+только для локальных плагинов без репозитория (`source: file`).
 
 Добавление колонок-слейвов без ручного ввода адреса:
 
@@ -103,4 +114,4 @@ python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7}.zip
 - `tools/smoke.py` — интеграционный смоук: бинарник + фейковая колонка по HTTP
   (добавление слейва, синк, идемпотентность, ключи). Запуск: `python3 tools/smoke.py`.
 
-Проверено: 25 юнит-тестов, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.
+Проверено: 26 юнит-тестов, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.
