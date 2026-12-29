@@ -2,6 +2,7 @@
 //! характерам и плагинам. Ключи и токены переносятся только по кнопке «Перенести ключи».
 mod api;
 mod backup;
+mod discover;
 mod fields;
 mod plugins;
 mod profiles;
@@ -82,6 +83,7 @@ struct Runtime {
     clients: Mutex<HashMap<String, Arc<Client>>>,
     applied: Mutex<HashMap<String, Value>>,
     pending: Mutex<Option<PendingAdd>>,
+    found: Mutex<Vec<discover::Discovered>>,
     busy: tokio::sync::Mutex<()>,
 }
 
@@ -110,6 +112,7 @@ impl Runtime {
             clients: Mutex::new(HashMap::new()),
             applied: Mutex::new(applied),
             pending: Mutex::new(None),
+            found: Mutex::new(Vec::new()),
             busy: tokio::sync::Mutex::new(()),
         }
     }
@@ -149,7 +152,7 @@ impl Runtime {
     async fn run_sync(self: &Arc<Self>) -> String {
         let slaves = self.slaves.read().unwrap().clone();
         if slaves.is_empty() {
-            return "Слейвы не добавлены. Нажмите «Добавить слейв» и укажите адрес и пароль панели.".into();
+            return "Слейвы не добавлены. Нажмите «Найти колонки в сети» (или «Добавить слейв» вручную).".into();
         }
         let cfg = self.cfg.read().unwrap().clone();
         let master = match self.read_master_settings() {
@@ -658,8 +661,110 @@ impl Runtime {
             }
             "add-slave" => Ok(self.action_add_slave(step, value)),
             "remove-slave" => Ok(self.action_remove_slave(step, value)),
+            "discover" => self.action_discover(step, value).await,
             "exclude-add" | "exclude-remove" | "exclude-list" => self.action_exclude(action, step, value).await,
             _ => Err(format!("Неизвестное действие: {action}")),
+        }
+    }
+
+    fn known_slave(slaves: &[Slave], d: &discover::Discovered) -> bool {
+        let host = d.host();
+        slaves.iter().any(|s| {
+            let h = s.host.trim();
+            if h == d.ip || h == host {
+                return true;
+            }
+            match h.rsplit_once(':') {
+                Some((ip, p)) => ip == d.ip && p.parse::<u16>().ok() == Some(d.port),
+                None => false,
+            }
+        })
+    }
+
+    async fn action_discover(&self, step: &str, value: &str) -> Result<Value, String> {
+        match step {
+            "" => {
+                let found = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    tokio::task::spawn_blocking(discover::discover),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
+                let slaves = self.slaves.read().unwrap().clone();
+                let fresh: Vec<discover::Discovered> =
+                    found.into_iter().filter(|d| !Self::known_slave(&slaves, d)).collect();
+                if fresh.is_empty() {
+                    return Ok(message(
+                        "Новых колонок в сети не найдено. Колонки должны быть включены и в той же сети (поиск по mDNS). Если колонка не отвечает — добавьте её вручную кнопкой «Добавить слейв».",
+                    ));
+                }
+                if fresh.len() == 1 {
+                    let d = &fresh[0];
+                    let name = d.display_name();
+                    *self.pending.lock().unwrap() = Some(PendingAdd { host: d.host(), name: name.clone() });
+                    log!("найдена колонка: {} ({})", name, d.host());
+                    return Ok(json!({
+                        "message": format!("Найдена колонка: {}. Введите пароль её панели.", d.option_label()),
+                        "prompt": { "step": "pass", "type": "password", "label": option_label(format!("Пароль панели «{name}»")) }
+                    }));
+                }
+                let options: Vec<Value> = fresh
+                    .iter()
+                    .map(|d| json!({"value": d.host(), "label": option_label(d.option_label())}))
+                    .collect();
+                let n = options.len();
+                *self.found.lock().unwrap() = fresh;
+                Ok(json!({
+                    "message": format!("Найдено колонок: {n}. Выберите, какую добавить."),
+                    "prompt": { "step": "pick", "type": "select", "label": "Колонка в сети", "options": options }
+                }))
+            }
+            "pick" => {
+                let found = self.found.lock().unwrap().clone();
+                let Some(d) = found.into_iter().find(|d| d.host() == value) else {
+                    return Ok(message("Колонка уже не в списке — нажмите «Найти колонки в сети» ещё раз."));
+                };
+                let name = d.display_name();
+                *self.pending.lock().unwrap() = Some(PendingAdd { host: d.host(), name: name.clone() });
+                log!("выбрана колонка: {} ({})", name, d.host());
+                Ok(json!({
+                    "message": format!("Колонка: {}. Введите пароль её панели.", d.option_label()),
+                    "prompt": { "step": "pass", "type": "password", "label": option_label(format!("Пароль панели «{name}»")) }
+                }))
+            }
+            "pass" => {
+                let Some(pending) = self.pending.lock().unwrap().take() else {
+                    return Ok(message("Начните поиск заново."));
+                };
+                if value.is_empty() {
+                    return Ok(message("Пароль пустой — добавление отменено."));
+                }
+                if pending.host.is_empty() {
+                    return Ok(message("Потерян адрес — начните поиск заново."));
+                }
+                let slave = Slave { name: pending.name.clone(), host: pending.host.clone(), password: value.to_string() };
+                {
+                    let mut slaves = self.slaves.write().unwrap();
+                    if let Some(old) = slaves.iter_mut().find(|s| s.host == slave.host) {
+                        *old = slave.clone();
+                    } else {
+                        slaves.push(slave.clone());
+                    }
+                }
+                let count = self.slaves.read().unwrap().len();
+                if let Err(e) = store::save_slaves(&self.dir, &self.slaves.read().unwrap()) {
+                    return Ok(message(&format!("Не удалось сохранить список слейвов: {e}")));
+                }
+                let _ = self.client(&slave);
+                log!("слейв добавлен (автопоиск): {} ({})", slave.name, slave.host);
+                Ok(message(&format!(
+                    "Колонка «{}» ({}) добавлена. Всего слейвов: {count}. Синхронизация — кнопкой или в ближайший цикл.",
+                    slave.name, slave.host
+                )))
+            }
+            _ => Ok(message("Неизвестный шаг — начните поиск заново.")),
         }
     }
 
