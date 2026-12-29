@@ -5,7 +5,6 @@ mod backup;
 mod fields;
 mod plugins;
 mod profiles;
-mod selfapi;
 mod store;
 
 use api::{Client, Slave};
@@ -64,7 +63,7 @@ impl Config {
             sync_profiles: flag("sync_profiles"),
             sync_plugins: flag("sync_plugins"),
             sync_network: flag("sync_network"),
-            exclude: fields::Exclude::from_settings(s),
+            exclude: fields::Exclude::default(),
         }
     }
 }
@@ -101,10 +100,12 @@ impl Runtime {
         let data_root = find_data_root(&dir);
         let applied = store::load_applied(&dir);
         let slaves = store::load_slaves(&dir);
+        let mut cfg = Config::from_settings(settings);
+        cfg.exclude = store::load_exclude(&dir, settings);
         Self {
             dir,
             data_root,
-            cfg: RwLock::new(Config::from_settings(settings)),
+            cfg: RwLock::new(cfg),
             slaves: RwLock::new(slaves),
             clients: Mutex::new(HashMap::new()),
             applied: Mutex::new(applied),
@@ -773,16 +774,12 @@ impl Runtime {
             if !changed {
                 return Ok(message(&format!("{title}: {row} — уже было.")));
             }
-            let Some(root) = self.data_root.as_deref() else {
-                return Ok(message("Не найден каталог данных колонки — исключение не сохранено."));
-            };
-            let rows = ex.rows();
-            return Ok(match selfapi::save_settings(root, "settings-sync", &json!({"exclude": rows})).await {
+            return Ok(match store::save_exclude(&self.dir, &ex) {
                 Ok(()) => {
                     self.cfg.write().unwrap().exclude = ex;
                     log!("исключение {}: {row}", if removing { "убрано" } else { "добавлено" });
                     message(&format!(
-                        "{title}: {row}. Действует сразу — и в автоцикле, и при переносе ключей. Таблица выше обновится после переоткрытия карточки."
+                        "{title}: {row}. Действует сразу — и в автоцикле, и при переносе ключей."
                     ))
                 }
                 Err(e) => message(&format!("Не удалось сохранить исключение: {}", clip(&e, 200))),
@@ -802,7 +799,7 @@ impl Runtime {
             let (msg, label) = if removing {
                 ("Выберите, что вернуть в синхронизацию.", "Что вернуть")
             } else {
-                ("Выберите из списка — или впишите ключ вручную в таблицу выше.", "Что не синхронизировать")
+                ("Выберите из списка, что не синхронизировать.", "Что не синхронизировать")
             };
             return Ok(json!({
                 "message": msg,
@@ -941,7 +938,9 @@ struct SyncPlugin {
 
 impl Plugin for SyncPlugin {
     fn configure(&self, settings: Map<String, Value>) {
-        *self.rt.cfg.write().unwrap() = Config::from_settings(&settings);
+        let mut next = Config::from_settings(&settings);
+        next.exclude = self.rt.cfg.read().unwrap().exclude.clone();
+        *self.rt.cfg.write().unwrap() = next;
         log!("настройки обновлены: интервал {} мин", self.rt.cfg.read().unwrap().interval_min);
     }
 

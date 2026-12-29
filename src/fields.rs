@@ -15,9 +15,8 @@ fn norm(s: &str) -> String {
 }
 
 impl Exclude {
-    pub fn from_settings(s: &Map<String, Value>) -> Self {
+    pub fn from_rows(rows: &[Value]) -> Self {
         let mut ex = Self::default();
-        let Some(rows) = s.get("exclude").and_then(Value::as_array) else { return ex };
         for row in rows {
             let kind = norm(row.get("kind").and_then(Value::as_str).unwrap_or(""));
             let value = norm(row.get("value").and_then(Value::as_str).unwrap_or(""));
@@ -35,6 +34,13 @@ impl Exclude {
             }
         }
         ex
+    }
+
+    pub fn from_settings(s: &Map<String, Value>) -> Self {
+        s.get("exclude")
+            .and_then(Value::as_array)
+            .map(|rows| Self::from_rows(rows))
+            .unwrap_or_default()
     }
 
     pub fn add(&mut self, kind: &str, value: &str) -> bool {
