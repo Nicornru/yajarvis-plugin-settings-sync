@@ -1,6 +1,56 @@
 //! Сборка patch для PUT /api/settings: только переносимое, только изменённое,
 //! с по-полевым мержем составных night/modes и сохранением железных полей слейва.
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
+
+/// Список исключений из настроек плагина: что не трогать на слейвах.
+#[derive(Clone, Debug, Default)]
+pub struct Exclude {
+    pub plugins: HashSet<String>,
+    pub settings: HashSet<String>,
+}
+
+fn norm(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+
+impl Exclude {
+    pub fn from_settings(s: &Map<String, Value>) -> Self {
+        let mut ex = Self::default();
+        let Some(rows) = s.get("exclude").and_then(Value::as_array) else { return ex };
+        for row in rows {
+            let kind = norm(row.get("kind").and_then(Value::as_str).unwrap_or(""));
+            let value = norm(row.get("value").and_then(Value::as_str).unwrap_or(""));
+            if value.is_empty() {
+                continue;
+            }
+            match kind.as_str() {
+                "плагин" | "plugin" => {
+                    ex.plugins.insert(value);
+                }
+                "настройка" | "setting" => {
+                    ex.settings.insert(value);
+                }
+                _ => {}
+            }
+        }
+        ex
+    }
+
+    pub fn skips_plugin(&self, id: &str) -> bool {
+        self.plugins.contains(&norm(id))
+    }
+
+    /// Путь через точку: `city`, `memory`, `night.from`, `vpn.openai`.
+    /// Верхний ключ исключает всё вложенное: `night` скрывает и `night.from`.
+    pub fn skips(&self, path: &str) -> bool {
+        let p = norm(path);
+        if self.settings.contains(&p) {
+            return true;
+        }
+        p.split('.').next().is_some_and(|top| self.settings.contains(top))
+    }
+}
 
 pub const GENERAL_KEYS: &[&str] = &[
     "wake_enabled",
@@ -63,6 +113,7 @@ pub fn build_patch(
     want_general: bool,
     want_network: bool,
     memory_last: Option<&Value>,
+    exclude: &Exclude,
 ) -> Patch {
     let mut patch = Map::new();
     let mut bio = None;
@@ -73,6 +124,9 @@ pub fn build_patch(
 
     if want_general {
         for &k in GENERAL_KEYS {
+            if exclude.skips(k) {
+                continue;
+            }
             // Трогаем только то, что слейв знает и показывает в /api/state:
             // у старых прошивок нет новых полей, и PUT с ними отклонил бы весь патч.
             let slave_known = sm.and_then(|s| s.get(k)).is_some() || k == "gemini_voice_likes";
@@ -95,12 +149,12 @@ pub fn build_patch(
         }
         // memory: в /api/state его нет — сравниваем с тем, что отправляли в прошлый раз.
         let desired_memory = mm.and_then(|m| m.get("memory")).cloned().unwrap_or_else(|| json!({}));
-        if memory_last != Some(&desired_memory) {
+        if !exclude.skips("memory") && memory_last != Some(&desired_memory) {
             patch.insert("memory".into(), desired_memory.clone());
             memory_sent = Some(desired_memory);
         }
         // radio: в настройках radio_off, в API и /api/state — radio (true = включено).
-        if sm.and_then(|s| s.get("radio")).is_some() {
+        if sm.and_then(|s| s.get("radio")).is_some() && !(exclude.skips("radio") || exclude.skips("radio_off")) {
             let radio_off = mm.and_then(|m| m.get("radio_off")).and_then(Value::as_bool).unwrap_or(false);
             let desired_radio = !radio_off;
             if sm.and_then(|s| s.get("radio")).and_then(Value::as_bool) != Some(desired_radio) {
@@ -113,7 +167,7 @@ pub fn build_patch(
         if let (Some(m_obj), Some(s_obj)) = (m_night.as_object(), s_night.as_object()) {
             let mut merged = s_obj.clone();
             for k in ["enabled", "from", "to"] {
-                if merged.contains_key(k) {
+                if merged.contains_key(k) && !exclude.skips(&format!("night.{k}")) {
                     if let Some(v) = m_obj.get(k) {
                         merged.insert(k.to_string(), v.clone());
                     }
@@ -130,7 +184,7 @@ pub fn build_patch(
         if let (Some(m_obj), Some(s_obj)) = (m_modes.as_object(), s_modes.as_object()) {
             let mut merged = s_obj.clone();
             for k in ["dnd", "from", "to", "clock_in_dnd", "offline_speech", "alice_confirmations"] {
-                if merged.contains_key(k) {
+                if merged.contains_key(k) && !exclude.skips(&format!("modes.{k}")) {
                     if let Some(v) = m_obj.get(k) {
                         merged.insert(k.to_string(), v.clone());
                     }
@@ -141,7 +195,7 @@ pub fn build_patch(
             }
         }
         // bio_thresholds: отдельным запросом, чтобы ошибка профиля не срывала остальное.
-        if ss.get("bio_thresholds").is_some() {
+        if ss.get("bio_thresholds").is_some() && !exclude.skips("bio_thresholds") {
             if let Some(mval) = mm.and_then(|m| m.get("bio_thresholds")) {
                 if !json_eq(mval, &ss["bio_thresholds"]) {
                     bio = Some(mval.clone());
@@ -151,13 +205,13 @@ pub fn build_patch(
     }
 
     if want_network {
-        if ss.get("dns_servers").is_some() {
+        if ss.get("dns_servers").is_some() && !exclude.skips("dns_servers") {
             let s_servers = ss.get("dns_servers").and_then(Value::as_str).unwrap_or("");
             let m_servers = mm.and_then(|m| m.get("dns_servers")).and_then(Value::as_str).unwrap_or("");
             if m_servers.trim() != s_servers.trim() {
                 patch.insert("dns_servers".into(), json!(m_servers));
             }
-            if ss.get("dns_mode").is_some() {
+            if ss.get("dns_mode").is_some() && !exclude.skips("dns_mode") {
                 let m_mode_raw = mm.and_then(|m| m.get("dns_mode")).and_then(Value::as_str).unwrap_or("");
                 let s_mode = ss.get("dns_mode").and_then(Value::as_str).unwrap_or("");
                 let desired_mode = compute_dns_effective(m_mode_raw, m_servers);
@@ -166,14 +220,14 @@ pub fn build_patch(
                 }
             }
         }
-        if ss.get("local_domain").is_some() {
+        if ss.get("local_domain").is_some() && !exclude.skips("local_domain") {
             let desired = mm.and_then(|m| m.get("local_domain")).and_then(Value::as_str).unwrap_or("");
             if ss.get("local_domain").and_then(Value::as_str) != Some(desired) {
                 patch.insert("local_domain".into(), json!(desired));
             }
         }
         for k in ["lan_only", "home_via"] {
-            if ss.get(k).is_none() {
+            if ss.get(k).is_none() || exclude.skips(k) {
                 continue;
             }
             if let Some(mval) = mm.and_then(|m| m.get(k)) {
@@ -188,6 +242,9 @@ pub fn build_patch(
                 let s_home = ss.get("home_use").cloned().unwrap_or_else(|| json!({}));
                 let mut changed = Map::new();
                 for (k, v) in m_home {
+                    if exclude.skips(&format!("home_use.{k}")) {
+                        continue;
+                    }
                     if s_home.get(k) != Some(v) {
                         changed.insert(k.clone(), v.clone());
                     }
@@ -203,6 +260,9 @@ pub fn build_patch(
                 let s_vpn = &slave_state["vpn"];
                 let mut changed = Map::new();
                 for (k, v) in m_vpn {
+                    if exclude.skips(&format!("vpn.{k}")) {
+                        continue;
+                    }
                     if s_vpn.get(k) != Some(v) {
                         changed.insert(k.clone(), v.clone());
                     }
@@ -212,7 +272,7 @@ pub fn build_patch(
                 }
             }
         }
-        if slave_state.get("vpn_auto_switch").is_some() {
+        if slave_state.get("vpn_auto_switch").is_some() && !exclude.skips("vpn_auto_switch") {
             let desired = mm.and_then(|m| m.get("vpn_auto_switch")).and_then(Value::as_bool).unwrap_or(false);
             if slave_state.get("vpn_auto_switch").and_then(Value::as_bool) != Some(desired) {
                 patch.insert("vpn_auto_switch".into(), json!(desired));
@@ -274,7 +334,7 @@ mod tests {
 
     #[test]
     fn patch_contains_only_transferable_differences_and_keeps_slave_hardware() {
-        let p = build_patch(&master(), &slave_state(), true, true, None);
+        let p = build_patch(&master(), &slave_state(), true, true, None, &Exclude::default());
         let core = p.core.as_object().unwrap();
         // железо мастера не попадает
         for k in ["mic_gain_db", "volume", "wake_sensitivity"] {
@@ -342,22 +402,61 @@ mod tests {
         s["vpn"] = json!({"openai": false});
         s["vpn_auto_switch"] = json!(true);
         // память уже отправляли ранее — повторно не шлём
-        let p = build_patch(&m, &s, true, true, Some(&json!({"separate": true, "model": "x"})));
+        let p = build_patch(&m, &s, true, true, Some(&json!({"separate": true, "model": "x"})), &Exclude::default());
         assert_eq!(p.core, json!({}), "patch: {}", p.core);
         assert!(p.bio.is_none());
         assert!(p.memory_sent.is_none());
         // без кеша память отправится один раз
-        let p = build_patch(&m, &s, true, true, None);
+        let p = build_patch(&m, &s, true, true, None, &Exclude::default());
         assert_eq!(p.core, json!({"memory": {"separate": true, "model": "x"}}));
     }
 
     #[test]
     fn groups_can_be_disabled() {
-        let p = build_patch(&master(), &slave_state(), false, false, None);
+        let p = build_patch(&master(), &slave_state(), false, false, None, &Exclude::default());
         assert_eq!(p.core, json!({}));
-        let p = build_patch(&master(), &slave_state(), true, false, Some(&json!({"separate": true, "model": "x"})));
+        let p = build_patch(&master(), &slave_state(), true, false, Some(&json!({"separate": true, "model": "x"})), &Exclude::default());
         assert!(p.core.get("dns_servers").is_none());
         assert!(p.core.get("city").is_some());
+    }
+
+    #[test]
+    fn exclude_skips_plugins_settings_and_nested_paths() {
+        let ex = Exclude::from_settings(
+            json!({
+                "exclude": [
+                    {"kind": "Плагин", "value": " Weather "},
+                    {"kind": "Настройка", "value": "CITY"},
+                    {"kind": "Настройка", "value": "night.from"},
+                    {"kind": "Настройка", "value": "vpn.openai"},
+                    {"kind": "Настройка", "value": "home_use.yandex"},
+                    {"kind": "Настройка", "value": "memory"},
+                    {"kind": "Настройка", "value": "radio_off"},
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        );
+        assert!(ex.skips_plugin("weather"));
+        assert!(!ex.skips_plugin("navidrome"));
+        let p = build_patch(&master(), &slave_state(), true, true, None, &ex);
+        let core = p.core.as_object().unwrap();
+        for k in ["city", "memory", "radio", "home_use", "vpn"] {
+            assert!(!core.contains_key(k), "{k}");
+        }
+        // night.from оставлен слейву, остальные поля ночного режима — от мастера
+        assert_eq!(
+            core["night"],
+            json!({"enabled": true, "from": "23:00", "to": "07:30", "voice": 35, "bright": 5, "speaker": 8})
+        );
+        assert!(p.memory_sent.is_none());
+        assert!(core.get("end_chime").is_some());
+
+        // верхний ключ исключает всё вложенное
+        let ex = Exclude::from_settings(json!({"exclude": [{"kind": "setting", "value": "night"}]}).as_object().unwrap());
+        assert!(ex.skips("night.from"));
+        let p = build_patch(&master(), &slave_state(), true, true, None, &ex);
+        assert!(p.core.get("night").is_none());
     }
 
     #[test]

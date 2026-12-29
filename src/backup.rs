@@ -1,5 +1,6 @@
 //! Кнопка «Перенести ключи»: разбор бэкапа слейва, merge настроек и сборка минимального
 //! bэкапа (backup.json + data/settings.json) для POST /api/backup/restore.
+use crate::fields::Exclude;
 use crate::profiles::find_slave_profile;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -99,7 +100,7 @@ fn copy_if_present(out: &mut Map<String, Value>, slave: &Map<String, Value>, key
 
 /// Итоговые настройки для restore: мастер приносит всё (включая ключи), слейв сохраняет
 /// перечисленное в PRESERVE, bt_*, железные части night/modes и громкость/подсветку профилей.
-pub fn merge_for_keys(master: &Value, slave: &Value) -> Value {
+pub fn merge_for_keys(master: &Value, slave: &Value, exclude: &Exclude) -> Value {
     let mut out = master.as_object().cloned().unwrap_or_default();
     let sl = slave.as_object().cloned().unwrap_or_default();
 
@@ -172,7 +173,70 @@ pub fn merge_for_keys(master: &Value, slave: &Value) -> Value {
         out.insert("active".into(), Value::String(active));
         out.insert("profiles".into(), Value::Array(profiles));
     }
-    Value::Object(out)
+    let mut out = Value::Object(out);
+    keep_excluded(&mut out, slave, exclude);
+    out
+}
+
+fn get_ci<'a>(map: &'a Map<String, Value>, key: &str) -> Option<(&'a String, &'a Value)> {
+    if let Some((k, v)) = map.get_key_value(key) {
+        return Some((k, v));
+    }
+    map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))
+}
+
+fn get_path<'a>(v: &'a Value, segs: &[&str]) -> Option<&'a Value> {
+    let (first, rest) = segs.split_first()?;
+    let (_, child) = get_ci(v.as_object()?, first)?;
+    if rest.is_empty() { Some(child) } else { get_path(child, rest) }
+}
+
+fn set_path(v: &mut Value, segs: &[&str], val: Value) {
+    let Some((first, rest)) = segs.split_first() else {
+        *v = val;
+        return;
+    };
+    let Some(map) = v.as_object_mut() else { return };
+    let key = get_ci(map, first).map(|(k, _)| k.clone()).unwrap_or_else(|| first.to_string());
+    if rest.is_empty() {
+        map.insert(key, val);
+        return;
+    }
+    if !map.contains_key(&key) {
+        map.insert(key.clone(), json!({}));
+    }
+    if let Some(child) = map.get_mut(&key) {
+        set_path(child, rest, val);
+    }
+}
+
+fn remove_path(v: &mut Value, segs: &[&str]) {
+    let Some((first, rest)) = segs.split_first() else { return };
+    let Some(map) = v.as_object_mut() else { return };
+    let Some(key) = get_ci(map, first).map(|(k, _)| k.clone()) else { return };
+    if rest.is_empty() {
+        map.remove(&key);
+    } else if let Some(child) = map.get_mut(&key) {
+        remove_path(child, rest);
+    }
+}
+
+/// Исключённые настройки при переносе ключей остаются слейва; если у слейва ключа нет,
+/// убираем мастерский — тогда подставится значение по умолчанию, как и было на слейве.
+fn keep_excluded(out: &mut Value, slave: &Value, exclude: &Exclude) {
+    for path in &exclude.settings {
+        let mut segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            continue;
+        }
+        if segs.len() == 1 && segs[0] == "radio" {
+            segs[0] = "radio_off"; // в settings.json ключ называется radio_off
+        }
+        match get_path(slave, &segs) {
+            Some(v) => set_path(out, &segs, v.clone()),
+            None => remove_path(out, &segs),
+        }
+    }
 }
 
 /// Минимальный бэкап для restore: backup.json + data/settings.json, без плагинов
@@ -246,7 +310,7 @@ mod tests {
 
     #[test]
     fn key_transfer_keeps_slave_hardware_and_identity() {
-        let merged = merge_for_keys(&master(), &slave());
+        let merged = merge_for_keys(&master(), &slave(), &Exclude::default());
         // мастер приносит секреты
         assert_eq!(merged["openai_key"], json!("sk-openai"));
         assert_eq!(merged["yandex_token"], json!("yandex-token"));
@@ -279,8 +343,30 @@ mod tests {
     }
 
     #[test]
+    fn excluded_settings_stay_with_slave_on_key_transfer() {
+        let ex = Exclude::from_settings(
+            json!({
+                "exclude": [
+                    {"kind": "Настройка", "value": "city"},
+                    {"kind": "Настройка", "value": "night.from"},
+                    {"kind": "Настройка", "value": "openai_key"}
+                ]
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let merged = merge_for_keys(&master(), &slave(), &ex);
+        assert_eq!(merged["city"], json!("Питер"));
+        assert_eq!(merged["openai_key"], json!(""));
+        assert_eq!(merged["night"]["from"], json!("00:00"));
+        assert_eq!(merged["night"]["enabled"], json!(true));
+        assert_eq!(merged["night"]["voice"], json!(55));
+        assert_eq!(merged["yandex_token"], json!("yandex-token"));
+    }
+
+    #[test]
     fn minimal_backup_zip_has_valid_manifest_and_roundtrips() {
-        let merged = merge_for_keys(&master(), &slave());
+        let merged = merge_for_keys(&master(), &slave(), &Exclude::default());
         let template = json!({"format": "yajarvis-backup", "schema_version": 1, "app_version": "0.11.6",
                               "created_at": "2026-12-29T10:00:00Z", "model": "mini1", "arch": "armv7"});
         let bytes = build_backup_zip(&merged, &template).unwrap();

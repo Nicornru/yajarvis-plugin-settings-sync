@@ -46,6 +46,7 @@ struct Config {
     sync_profiles: bool,
     sync_plugins: bool,
     sync_network: bool,
+    exclude: fields::Exclude,
 }
 
 impl Config {
@@ -58,6 +59,7 @@ impl Config {
             sync_profiles: flag("sync_profiles"),
             sync_plugins: flag("sync_plugins"),
             sync_network: flag("sync_network"),
+            exclude: fields::Exclude::from_settings(s),
         }
     }
 }
@@ -194,7 +196,7 @@ impl Runtime {
             if cfg.sync_general || cfg.sync_network {
                 let host_key = c.slave.host.clone();
                 let last = self.applied.lock().unwrap().get(&host_key).cloned();
-                let p = fields::build_patch(m, &state, cfg.sync_general, cfg.sync_network, last.as_ref());
+                let p = fields::build_patch(m, &state, cfg.sync_general, cfg.sync_network, last.as_ref(), &cfg.exclude);
                 let count = p.core.as_object().map(|o| o.len()).unwrap_or(0);
                 if count > 0 {
                     match c.put_settings(&p.core).await {
@@ -220,7 +222,7 @@ impl Runtime {
         }
 
         if cfg.sync_plugins {
-            let (n, e) = self.sync_plugins(c, &state).await;
+            let (n, e) = self.sync_plugins(c, &state, &cfg.exclude).await;
             notes.extend(n);
             errors.extend(e);
         }
@@ -433,7 +435,7 @@ impl Runtime {
         (notes, errors, changed)
     }
 
-    async fn sync_plugins(&self, c: &Client, state: &Value) -> (Vec<String>, Vec<String>) {
+    async fn sync_plugins(&self, c: &Client, state: &Value, exclude: &fields::Exclude) -> (Vec<String>, Vec<String>) {
         let mut notes = Vec::new();
         let mut errors = Vec::new();
         let Some(root) = self.data_root.as_deref() else { return (notes, errors) };
@@ -472,7 +474,7 @@ impl Runtime {
         let Some(entries) = pj.as_object() else { return (notes, errors) };
 
         for (id, st) in entries {
-            if id == "settings-sync" {
+            if id == "settings-sync" || exclude.skips_plugin(id) {
                 continue;
             }
             if st.get("removed").and_then(Value::as_bool) == Some(true) {
@@ -566,7 +568,8 @@ impl Runtime {
     async fn keys_one(&self, c: &Client, master: &Value) -> Result<String, String> {
         let zip = c.backup().await?;
         let (manifest, slave_settings) = backup::read_backup_zip(&zip)?;
-        let merged = backup::merge_for_keys(master, &slave_settings);
+        let exclude = self.cfg.read().unwrap().exclude.clone();
+        let merged = backup::merge_for_keys(master, &slave_settings, &exclude);
         let out_zip = backup::build_backup_zip(&merged, &manifest)?;
         let res = c.restore(out_zip).await?;
         let restarting = res.get("restarting").and_then(Value::as_bool).unwrap_or(false);
