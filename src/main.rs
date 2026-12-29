@@ -41,7 +41,7 @@ fn same_prompt(a: &Value, b: &Value) -> bool {
 
 #[derive(Clone, Debug)]
 struct Config {
-    interval_s: u64,
+    interval_min: u64,
     sync_general: bool,
     sync_profiles: bool,
     sync_plugins: bool,
@@ -50,10 +50,10 @@ struct Config {
 
 impl Config {
     fn from_settings(s: &Map<String, Value>) -> Self {
-        let interval = s.get("interval_s").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(900.0);
+        let interval = s.get("interval_min").and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(15.0);
         let flag = |k: &str| s.get(k).and_then(Value::as_bool).unwrap_or(true);
         Self {
-            interval_s: (interval as u64).clamp(300, 86400),
+            interval_min: (interval as u64).clamp(5, 1440),
             sync_general: flag("sync_general"),
             sync_profiles: flag("sync_profiles"),
             sync_plugins: flag("sync_plugins"),
@@ -783,7 +783,7 @@ struct SyncPlugin {
 impl Plugin for SyncPlugin {
     fn configure(&self, settings: Map<String, Value>) {
         *self.rt.cfg.write().unwrap() = Config::from_settings(&settings);
-        log!("настройки обновлены: интервал {} с", self.rt.cfg.read().unwrap().interval_s);
+        log!("настройки обновлены: интервал {} мин", self.rt.cfg.read().unwrap().interval_min);
     }
 
     fn request(&self, method: &str, params: Value) -> Response<'_> {
@@ -805,12 +805,12 @@ fn spawn_loop(rt: Arc<Runtime>) {
         // даём колонке и сети встать после старта
         tokio::time::sleep(Duration::from_secs(45)).await;
         loop {
-            let interval = rt.cfg.read().unwrap().interval_s.max(300);
+            let interval = rt.cfg.read().unwrap().interval_min.max(5);
             if !rt.slaves.read().unwrap().is_empty() {
                 let msg = rt.sync_now().await;
                 log!("автосинхронизация: {}", msg);
             }
-            tokio::time::sleep(Duration::from_secs(interval)).await;
+            tokio::time::sleep(Duration::from_secs(interval * 60)).await;
         }
     });
 }
