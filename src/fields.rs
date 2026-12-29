@@ -37,6 +37,43 @@ impl Exclude {
         ex
     }
 
+    pub fn add(&mut self, kind: &str, value: &str) -> bool {
+        let v = norm(value);
+        if v.is_empty() {
+            return false;
+        }
+        match norm(kind).as_str() {
+            "плагин" | "plugin" => self.plugins.insert(v),
+            "настройка" | "setting" => self.settings.insert(v),
+            _ => false,
+        }
+    }
+
+    pub fn remove(&mut self, kind: &str, value: &str) -> bool {
+        let v = norm(value);
+        match norm(kind).as_str() {
+            "плагин" | "plugin" => self.plugins.remove(&v),
+            "настройка" | "setting" => self.settings.remove(&v),
+            _ => false,
+        }
+    }
+
+    /// Канонические строки для таблицы `exclude` в настройках плагина.
+    pub fn rows(&self) -> Vec<Value> {
+        let mut plugins: Vec<&String> = self.plugins.iter().collect();
+        plugins.sort();
+        let mut settings: Vec<&String> = self.settings.iter().collect();
+        settings.sort();
+        let mut out = Vec::with_capacity(plugins.len() + settings.len());
+        for id in plugins {
+            out.push(json!({"kind": "Плагин", "value": id}));
+        }
+        for key in settings {
+            out.push(json!({"kind": "Настройка", "value": key}));
+        }
+        out
+    }
+
     pub fn skips_plugin(&self, id: &str) -> bool {
         self.plugins.contains(&norm(id))
     }
@@ -72,6 +109,81 @@ pub const GENERAL_KEYS: &[&str] = &[
     "counteractivation_enabled",
     "gemini_voice_likes",
 ];
+
+/// Что можно исключить из синхронизации: ключ и человеческое название для списка.
+pub const SETTING_LABELS: &[(&str, &str)] = &[
+    ("wake_enabled", "Слово пробуждения"),
+    ("wake_interrupt", "Перебивать ответ"),
+    ("voice_barge_in", "Голосовое перебивание"),
+    ("end_chime", "Звук окончания ответа"),
+    ("wake_reply_enabled", "Ответ на пробуждение"),
+    ("wake_reply_instant", "Мгновенный ответ"),
+    ("wake_reply_sound", "Звук ответа"),
+    ("voice_error_alice", "Голос ошибки Алисы"),
+    ("wake_check", "Проверка пробуждения"),
+    ("follow_up_s", "Пауза продолжения разговора"),
+    ("city", "Город"),
+    ("timezone", "Часовой пояс"),
+    ("language", "Язык"),
+    ("music_source", "Источник музыки"),
+    ("radio", "Радио"),
+    ("memory", "Память"),
+    ("bio_enabled", "Биометрия"),
+    ("bio_thresholds", "Пороги биометрии"),
+    ("counteractivation_enabled", "Контрпробуждение"),
+    ("gemini_voice_likes", "Лайки голосов Gemini"),
+    ("alarm_prep", "Подготовка будильника"),
+    ("night", "Ночной режим (весь)"),
+    ("night.enabled", "Ночной режим: включён"),
+    ("night.from", "Ночной режим: с"),
+    ("night.to", "Ночной режим: до"),
+    ("modes", "Режимы (все)"),
+    ("modes.dnd", "Режим «Не беспокоить»"),
+    ("modes.from", "Режим DND: с"),
+    ("modes.to", "Режим DND: до"),
+    ("modes.clock_in_dnd", "Часы в DND"),
+    ("modes.offline_speech", "Офлайн-ответы"),
+    ("modes.alice_confirmations", "Подтверждения Алисы"),
+    ("dns_servers", "DNS-серверы"),
+    ("dns_mode", "Режим DNS"),
+    ("local_domain", "Локальный домен"),
+    ("lan_only", "Только из домашней сети"),
+    ("home_via", "Домашние команды через"),
+    ("home_use", "Дом: все сервисы"),
+    ("vpn", "VPN: все сервисы"),
+    ("vpn_auto_switch", "VPN: автопереключение"),
+];
+
+pub fn setting_label(key: &str) -> String {
+    let k = norm(key);
+    SETTING_LABELS
+        .iter()
+        .find(|(key, _)| *key == k)
+        .map(|(_, label)| (*label).to_owned())
+        .unwrap_or_else(|| key.to_owned())
+}
+
+/// Пары (ключ, подпись) для списка исключений: обычные настройки плюс
+/// реальные сервисы из `vpn` и `home_use`, если они есть у мастера.
+pub fn setting_choices(master: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = SETTING_LABELS
+        .iter()
+        .map(|(k, l)| ((*k).to_owned(), (*l).to_owned()))
+        .collect();
+    for (group, title) in [("vpn", "VPN"), ("home_use", "Дом")] {
+        let Some(obj) = master.get(group).and_then(Value::as_object) else { continue };
+        let mut keys: Vec<&String> = obj.keys().collect();
+        keys.sort();
+        for k in keys {
+            let path = format!("{group}.{}", norm(k));
+            if out.iter().any(|(p, _)| p == &path) {
+                continue;
+            }
+            out.push((path, format!("{title}: {k}")));
+        }
+    }
+    out
+}
 
 /// Числовое равенство (5.0 == 5), вложенные объекты/массивы — рекурсивно.
 pub fn json_eq(a: &Value, b: &Value) -> bool {
@@ -457,6 +569,34 @@ mod tests {
         assert!(ex.skips("night.from"));
         let p = build_patch(&master(), &slave_state(), true, true, None, &ex);
         assert!(p.core.get("night").is_none());
+    }
+
+    #[test]
+    fn exclude_rows_add_remove_and_choices() {
+        let mut ex = Exclude::default();
+        assert!(ex.add("plugin", "Weather"));
+        assert!(ex.add("setting", "City"));
+        assert!(!ex.add("plugin", " weather "));
+        assert_eq!(
+            ex.rows(),
+            vec![
+                json!({"kind": "Плагин", "value": "weather"}),
+                json!({"kind": "Настройка", "value": "city"})
+            ]
+        );
+        assert!(ex.remove("plugin", "WEATHER"));
+        assert!(!ex.remove("plugin", "weather"));
+        assert!(!ex.remove("setting", "nope"));
+
+        let choices = setting_choices(&json!({
+            "vpn": {"openai": true, "anthropic": false},
+            "home_use": {"yandex": true}
+        }));
+        assert!(choices.iter().any(|(k, l)| k == "vpn.openai" && l == "VPN: openai"));
+        assert!(choices.iter().any(|(k, _)| k == "home_use.yandex"));
+        assert!(choices.iter().any(|(k, _)| k == "night.from"));
+        assert_eq!(setting_label("CITY"), "Город");
+        assert_eq!(setting_label("custom_unknown"), "custom_unknown");
     }
 
     #[test]
