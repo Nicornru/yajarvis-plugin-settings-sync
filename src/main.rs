@@ -24,8 +24,9 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
 }
 
+/// Предел ядра — 500 символов на message действия; отдаём максимум, не обрезая заранее.
 fn message(s: &str) -> Value {
-    json!({ "message": clip(s, 480) })
+    json!({ "message": clip(s, 499) })
 }
 
 fn option_label(s: String) -> String {
@@ -172,7 +173,7 @@ impl Runtime {
             log!("{}: {}", slave.name, msg);
             parts.push(format!("{}: {}", slave.name, msg));
         }
-        clip(&parts.join("; "), 480)
+        parts.join("; ")
     }
 
     async fn sync_slave(&self, c: &Client, master: Option<&Value>, cfg: &Config) -> String {
@@ -248,9 +249,9 @@ impl Runtime {
             if !out.is_empty() {
                 out.push_str("; ");
             }
-            out.push_str(&format!("ошибки: {}", clip(&errors.join(", "), 140)));
+            out.push_str(&format!("ошибки: {}", errors.join(", ")));
         }
-        clip(&out, 220)
+        out
     }
 
     /// Зеркалит промпты и характеры мастера на слейв. Возвращает (заметки, ошибки, были_изменения).
@@ -617,7 +618,7 @@ impl Runtime {
             log!("ключи {}: {}", s.name, msg);
             out.push(format!("{}: {}", s.name, msg));
         }
-        clip(&out.join("; "), 480)
+        out.join("; ")
     }
 
     async fn check_slaves(self: &Arc<Self>) -> String {
@@ -645,7 +646,7 @@ impl Runtime {
                 Err(e) => out.push(format!("{}: ошибка — {}", s.name, clip(&e, 60))),
             }
         }
-        clip(&out.join("; "), 480)
+        out.join("; ")
     }
 
     async fn handle_action(self: &Arc<Self>, params: &Value) -> Result<Value, String> {
@@ -1107,6 +1108,17 @@ fn spawn_loop(rt: Arc<Runtime>) {
             tokio::time::sleep(Duration::from_secs(interval * 60)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod message_tests {
+    #[test]
+    fn message_fits_core_limit_and_keeps_full_short_text() {
+        let short = super::message("отчёт целиком");
+        assert_eq!(short["message"], "отчёт целиком");
+        let long = super::message(&"я".repeat(1000));
+        assert_eq!(long["message"].as_str().unwrap().chars().count(), 500);
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]

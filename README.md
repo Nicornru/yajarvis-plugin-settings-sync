@@ -105,4 +105,4 @@ python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7}.zip
 - `tools/smoke.py` — интеграционный смоук: бинарник + фейковая колонка по HTTP
   (добавление слейва, синк, идемпотентность, ключи). Запуск: `python3 tools/smoke.py`.
 
-Проверено: 23 юнит-теста, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.
+Проверено: 25 юнит-тестов, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.
