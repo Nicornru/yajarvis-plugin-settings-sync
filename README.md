@@ -1,0 +1,72 @@
+# settings-sync — плагин синхронизации колонок Jarvis
+
+Rust-плагин (`kind: "rust"`, arch `arm64`), который ставится **только на колонку-мастер**
+(Миди, Jarvis 0.11.9) и держит остальные колонки дома синхронными по ней:
+общие настройки, характеры/промпты, плагины. Ядро YaJarvis не меняется — всё через
+штатный HTTP API панелей.
+
+## Что переносится автоматически (hot, без перезапуска слейвов)
+
+- **Общие настройки** (`PUT /api/settings`, только изменённое): пробуждение и диалог,
+  память, город/язык, источник музыки, ночной режим `enabled/from/to`, DND, пороги
+  голоса, `bio_*`.
+- **Сеть** (тумблер): DNS, локальный домен, `lan_only`, `home_via/home_use`,
+  флаги `vpn`, `vpn_auto_switch`.
+- **Характеры и промпты**: профили мастера (громкость и подсветка остаются у слейва,
+  `volume`/`led`), активный, порядок; лишние профили и промпты слейва удаляются.
+- **Плагины**: установка и обновление (Lua — копией с мастера; нативный — копией при
+  той же архитектуре, иначе слейв ставит сам из каталога по id; на Android-форке
+  нативные не трогаются), включённость и настройки (пароли — по совпадению маски хвоста).
+  Удаление плагина на мастере не реплицируется.
+
+## Что переносится только по кнопке «Перенести ключи»
+
+Секреты ядра: API-ключи, `yandex_token`, `vless`, `proxy_yandex`, `vpn_subscriptions`,
+`home_assistant` (токен + псевдонимы), `ha_bridge_token`, `ha_phrases`, `wake_profile`.
+Как: `GET /api/backup` слейва → merge (слейв сохраняет `password_hash`, `session_key`,
+всё железо, `speaker_room`, `ha_sound_target`, `update_repo` форка, `bt_*`, `train_*`) →
+минимальный zip → `POST /api/backup/restore` (транзакционно). Возможен перезапуск jarvisd
+на слейве. Во время разговора/музыки restore откажет — повторите позже.
+
+## Что не синхронизируется никогда
+
+`mic_gain_db`, `mic_boost_db`, `wake_sensitivity*`, громкости, `music_eq`, `room_eq`,
+`alice_duck*`, `vol_scale`, `led.*`, `modes.clock/brightness/lock_buttons`,
+`night.voice/bright/speaker`, `bt_*`, `double_tap_scene`, `alarm_stream_url`,
+`standalone_no_alice`, `native_timers`, `profile.volume`, `profile.led`,
+`speaker_room`, `ha_sound_target`, `update_*`, `train_*`, `password_hash`, `session_key`.
+
+## Установка
+
+Готовый архив — в [Releases](../../releases) (`settings-sync-arm64.zip`).
+
+1. На колонке-мастере (arm64): панель → Плагины → загрузить `settings-sync-arm64.zip`.
+2. Карточка плагина → «Добавить слейв» → IP (или IP:порт), имя, пароль панели слейва.
+   Список слейвов и пароли хранятся в `data/slaves.json` (0600) в каталоге плагина.
+3. «Проверить связь», затем «Синхронизировать сейчас» (дальше — само каждые `interval_s`).
+4. «Перенести ключи» — когда на мастере добавили/сменили ключ и хотите отдать его слейвам.
+
+Сборка из исходников (WSL/Linux, `jarvis-plugin-sdk` тянется из `newfpv/YaJarvis`):
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+cargo test
+cargo build --release --target aarch64-unknown-linux-musl
+python3 tools/package.py     # → dist/settings-sync-arm64.zip
+```
+
+Настройки плагина: интервал (300–86400 с, по умолчанию 900) и тумблеры групп
+(общие / характеры / плагины / сеть).
+
+## Разработка
+
+- `src/api.rs` — HTTP-клиент панели (cookie сессии, `X-Jarvis: 1`).
+- `src/fields.rs` — сборка patch настроек (только переносимое и изменённое).
+- `src/profiles.rs` — характеры (поиск по id/имени, payload, сравнение).
+- `src/plugins.rs` — матрица пушей плагинов, патч настроек с паролями, zip пакета.
+- `src/backup.rs` — разбор бэкапа, merge ключей, минимальный backup-zip.
+- `src/store.rs` — `slaves.json`, кеш `applied.json` (память).
+- `tools/smoke.py` — интеграционный смоук: бинарник + фейковая колонка по HTTP
+  (добавление слейва, синк, идемпотентность, ключи). Запуск: `python3 tools/smoke.py`.
+
+Проверено: 16 юнит-тестов, сборка под `aarch64-unknown-linux-musl`, смоук `SMOKE OK`.

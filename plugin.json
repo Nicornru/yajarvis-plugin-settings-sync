@@ -1,0 +1,60 @@
+{
+  "id": "settings-sync",
+  "name": "Синхронизация настроек",
+  "version": "1.0.0",
+  "description": "Держит остальные колонки дома в соответствии с этой колонкой-мастером: общие настройки, характеры и плагины. Ключи и токены переносятся только по кнопке.",
+  "author": "Nicornru",
+  "kind": "rust",
+  "arch": "arm64",
+  "main": "settings-sync",
+  "api": 1,
+  "category": "system",
+  "icon": "refresh",
+  "min_core": "0.11.6",
+  "settings": [
+    {
+      "key": "interval_s",
+      "label": "Интервал синхронизации, секунд",
+      "type": "number",
+      "hint": "Как часто проверять слейвы. 900 = каждые 15 минут.",
+      "default": 900,
+      "min": 300,
+      "max": 86400
+    },
+    {
+      "key": "sync_general",
+      "label": "Общие настройки",
+      "type": "bool",
+      "hint": "Пробуждение, диалог, город, язык, память, ночной режим и DND.",
+      "default": true
+    },
+    {
+      "key": "sync_profiles",
+      "label": "Характеры и промпты",
+      "type": "bool",
+      "hint": "Ассистенты и их промпты; громкость и подсветка профиля остаются у слейва.",
+      "default": true
+    },
+    {
+      "key": "sync_plugins",
+      "label": "Плагины",
+      "type": "bool",
+      "hint": "Установка и обновление плагинов мастера на слейвах, их включённость и настройки.",
+      "default": true
+    },
+    {
+      "key": "sync_network",
+      "label": "Сеть",
+      "type": "bool",
+      "hint": "DNS, локальный домен, доступ только из LAN, «через VPN» и флаги VPN.",
+      "default": true
+    }
+  ],
+  "actions": [
+    { "id": "sync", "label": "Синхронизировать сейчас" },
+    { "id": "keys", "label": "Перенести ключи" },
+    { "id": "check", "label": "Проверить связь" },
+    { "id": "add-slave", "label": "Добавить слейв" },
+    { "id": "remove-slave", "label": "Убрать слейв" }
+  ]
+}

@@ -1,0 +1,369 @@
+//! Сборка patch для PUT /api/settings: только переносимое, только изменённое,
+//! с по-полевым мержем составных night/modes и сохранением железных полей слейва.
+use serde_json::{json, Map, Value};
+
+pub const GENERAL_KEYS: &[&str] = &[
+    "wake_enabled",
+    "wake_interrupt",
+    "voice_barge_in",
+    "end_chime",
+    "wake_reply_enabled",
+    "wake_reply_instant",
+    "wake_reply_sound",
+    "voice_error_alice",
+    "wake_check",
+    "follow_up_s",
+    "city",
+    "timezone",
+    "language",
+    "music_source",
+    "alarm_prep",
+    "bio_enabled",
+    "counteractivation_enabled",
+    "gemini_voice_likes",
+];
+
+/// Числовое равенство (5.0 == 5), вложенные объекты/массивы — рекурсивно.
+pub fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+        }
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(v, w)| json_eq(v, w)),
+        _ => a == b,
+    }
+}
+
+pub struct Patch {
+    /// Для PUT /api/settings (без bio_thresholds — он уходит отдельным запросом).
+    pub core: Value,
+    pub bio: Option<Value>,
+    /// Значение memory, если его отправили (сохранить в кеш для этого слейва).
+    pub memory_sent: Option<Value>,
+}
+
+pub fn compute_dns_effective(mode: &str, servers: &str) -> String {
+    let m = mode.trim().to_ascii_lowercase();
+    if !m.is_empty() {
+        m
+    } else if servers.trim().is_empty() {
+        "auto".into()
+    } else {
+        "custom".into()
+    }
+}
+
+/// Строит patch настроек.
+/// `master` — settings.json мастера, `slave_state` — GET /api/state слейва,
+/// `memory_last` — последнее отправленное на слейв значение memory (его нет в /api/state).
+pub fn build_patch(
+    master: &Value,
+    slave_state: &Value,
+    want_general: bool,
+    want_network: bool,
+    memory_last: Option<&Value>,
+) -> Patch {
+    let mut patch = Map::new();
+    let mut bio = None;
+    let mut memory_sent = None;
+    let ss = &slave_state["settings"];
+    let sm = ss.as_object();
+    let mm = master.as_object();
+
+    if want_general {
+        for &k in GENERAL_KEYS {
+            // Трогаем только то, что слейв знает и показывает в /api/state:
+            // у старых прошивок нет новых полей, и PUT с ними отклонил бы весь патч.
+            let slave_known = sm.and_then(|s| s.get(k)).is_some() || k == "gemini_voice_likes";
+            if !slave_known {
+                continue;
+            }
+            let mval = if k == "gemini_voice_likes" {
+                mm.and_then(|m| m.get(k)).cloned().unwrap_or_else(|| json!([]))
+            } else {
+                match mm.and_then(|m| m.get(k)) {
+                    Some(v) => v.clone(),
+                    None => continue,
+                }
+            };
+            let sval_raw = sm.and_then(|s| s.get(k)).cloned().unwrap_or(Value::Null);
+            let sval = if k == "gemini_voice_likes" && sval_raw.is_null() { json!([]) } else { sval_raw };
+            if !json_eq(&mval, &sval) {
+                patch.insert(k.to_string(), mval);
+            }
+        }
+        // memory: в /api/state его нет — сравниваем с тем, что отправляли в прошлый раз.
+        let desired_memory = mm.and_then(|m| m.get("memory")).cloned().unwrap_or_else(|| json!({}));
+        if memory_last != Some(&desired_memory) {
+            patch.insert("memory".into(), desired_memory.clone());
+            memory_sent = Some(desired_memory);
+        }
+        // radio: в настройках radio_off, в API и /api/state — radio (true = включено).
+        if sm.and_then(|s| s.get("radio")).is_some() {
+            let radio_off = mm.and_then(|m| m.get("radio_off")).and_then(Value::as_bool).unwrap_or(false);
+            let desired_radio = !radio_off;
+            if sm.and_then(|s| s.get("radio")).and_then(Value::as_bool) != Some(desired_radio) {
+                patch.insert("radio".into(), json!(desired_radio));
+            }
+        }
+        // night: от мастера только enabled/from/to; голос, яркость и громкость — слейва.
+        let m_night = &master["night"];
+        let s_night = &ss["night"];
+        if let (Some(m_obj), Some(s_obj)) = (m_night.as_object(), s_night.as_object()) {
+            let mut merged = s_obj.clone();
+            for k in ["enabled", "from", "to"] {
+                if merged.contains_key(k) {
+                    if let Some(v) = m_obj.get(k) {
+                        merged.insert(k.to_string(), v.clone());
+                    }
+                }
+            }
+            if !json_eq(&Value::Object(merged.clone()), s_night) {
+                patch.insert("night".into(), Value::Object(merged));
+            }
+        }
+        // modes: от мастера dnd/from/to/clock_in_dnd/offline_speech/alice_confirmations;
+        // часы, яркость и блокировка кнопок — слейва. Ключи, которых нет у слейва, не шлём.
+        let m_modes = &master["modes"];
+        let s_modes = &ss["modes"];
+        if let (Some(m_obj), Some(s_obj)) = (m_modes.as_object(), s_modes.as_object()) {
+            let mut merged = s_obj.clone();
+            for k in ["dnd", "from", "to", "clock_in_dnd", "offline_speech", "alice_confirmations"] {
+                if merged.contains_key(k) {
+                    if let Some(v) = m_obj.get(k) {
+                        merged.insert(k.to_string(), v.clone());
+                    }
+                }
+            }
+            if !json_eq(&Value::Object(merged.clone()), s_modes) {
+                patch.insert("modes".into(), Value::Object(merged));
+            }
+        }
+        // bio_thresholds: отдельным запросом, чтобы ошибка профиля не срывала остальное.
+        if ss.get("bio_thresholds").is_some() {
+            if let Some(mval) = mm.and_then(|m| m.get("bio_thresholds")) {
+                if !json_eq(mval, &ss["bio_thresholds"]) {
+                    bio = Some(mval.clone());
+                }
+            }
+        }
+    }
+
+    if want_network {
+        if ss.get("dns_servers").is_some() {
+            let s_servers = ss.get("dns_servers").and_then(Value::as_str).unwrap_or("");
+            let m_servers = mm.and_then(|m| m.get("dns_servers")).and_then(Value::as_str).unwrap_or("");
+            if m_servers.trim() != s_servers.trim() {
+                patch.insert("dns_servers".into(), json!(m_servers));
+            }
+            if ss.get("dns_mode").is_some() {
+                let m_mode_raw = mm.and_then(|m| m.get("dns_mode")).and_then(Value::as_str).unwrap_or("");
+                let s_mode = ss.get("dns_mode").and_then(Value::as_str).unwrap_or("");
+                let desired_mode = compute_dns_effective(m_mode_raw, m_servers);
+                if desired_mode != s_mode && !(desired_mode == "custom" && m_servers.trim().is_empty()) {
+                    patch.insert("dns_mode".into(), json!(desired_mode));
+                }
+            }
+        }
+        if ss.get("local_domain").is_some() {
+            let desired = mm.and_then(|m| m.get("local_domain")).and_then(Value::as_str).unwrap_or("");
+            if ss.get("local_domain").and_then(Value::as_str) != Some(desired) {
+                patch.insert("local_domain".into(), json!(desired));
+            }
+        }
+        for k in ["lan_only", "home_via"] {
+            if ss.get(k).is_none() {
+                continue;
+            }
+            if let Some(mval) = mm.and_then(|m| m.get(k)) {
+                if ss.get(k) != Some(mval) {
+                    patch.insert(k.to_string(), mval.clone());
+                }
+            }
+        }
+        // home_use: patch сливает ключи; сравниваем каждый ключ мастера с состоянием слейва.
+        if ss.get("home_use").is_some() {
+            if let Some(m_home) = mm.and_then(|m| m.get("home_use")).and_then(Value::as_object) {
+                let s_home = ss.get("home_use").cloned().unwrap_or_else(|| json!({}));
+                let mut changed = Map::new();
+                for (k, v) in m_home {
+                    if s_home.get(k) != Some(v) {
+                        changed.insert(k.clone(), v.clone());
+                    }
+                }
+                if !changed.is_empty() {
+                    patch.insert("home_use".into(), Value::Object(changed));
+                }
+            }
+        }
+        // vpn: patch сливает ключи; состояние слейва — эффективные значения use_vpn.
+        if slave_state.get("vpn").and_then(Value::as_object).is_some() {
+            if let Some(m_vpn) = mm.and_then(|m| m.get("vpn")).and_then(Value::as_object) {
+                let s_vpn = &slave_state["vpn"];
+                let mut changed = Map::new();
+                for (k, v) in m_vpn {
+                    if s_vpn.get(k) != Some(v) {
+                        changed.insert(k.clone(), v.clone());
+                    }
+                }
+                if !changed.is_empty() {
+                    patch.insert("vpn".into(), Value::Object(changed));
+                }
+            }
+        }
+        if slave_state.get("vpn_auto_switch").is_some() {
+            let desired = mm.and_then(|m| m.get("vpn_auto_switch")).and_then(Value::as_bool).unwrap_or(false);
+            if slave_state.get("vpn_auto_switch").and_then(Value::as_bool) != Some(desired) {
+                patch.insert("vpn_auto_switch".into(), json!(desired));
+            }
+        }
+    }
+
+    Patch { core: Value::Object(patch), bio, memory_sent }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn master() -> Value {
+        json!({
+            "wake_enabled": true, "wake_interrupt": true, "voice_barge_in": false, "end_chime": true,
+            "wake_reply_enabled": true, "wake_reply_instant": false, "wake_reply_sound": "voice",
+            "voice_error_alice": true, "wake_check": false,
+            "follow_up_s": 5.0, "city": "Москва", "timezone": "Europe/Moscow", "language": "ru",
+            "music_source": "navidrome", "alarm_prep": {"minutes": 15, "devices": [], "summary": false},
+            "bio_enabled": false, "counteractivation_enabled": false,
+            "gemini_voice_likes": [],
+            "radio_off": false,
+            "memory": {"separate": true, "model": "x"},
+            "bio_thresholds": {"p1": 80.0},
+            "night": {"enabled": true, "from": "23:30", "to": "07:30", "voice": 20, "bright": 10, "speaker": 3},
+            "modes": {"clock": true, "brightness": 60, "dnd": true, "from": "22:00", "to": "08:00",
+                      "clock_in_dnd": true, "lock_buttons": false, "offline_speech": false, "alice_confirmations": true},
+            "dns_servers": "1.1.1.1", "dns_mode": "custom", "local_domain": "home",
+            "lan_only": true, "home_via": "jarvis", "home_use": {"yandex": true},
+            "vpn": {"openai": false}, "vpn_auto_switch": true,
+            "mic_gain_db": 99, "volume": 99, "wake_sensitivity": 9
+        })
+    }
+
+    fn slave_state() -> Value {
+        json!({
+            "settings": {
+                "wake_enabled": true, "wake_interrupt": true, "voice_barge_in": true, "end_chime": false,
+                "wake_reply_enabled": true, "wake_reply_instant": false, "wake_reply_sound": "voice",
+                "voice_error_alice": true, "wake_check": true,
+                "follow_up_s": 5, "city": "Санкт-Петербург", "timezone": "Europe/Moscow", "language": "ru",
+                "music_source": "alice", "alarm_prep": {"minutes": 15, "devices": [], "summary": false},
+                "bio_enabled": false, "counteractivation_enabled": true,
+                "radio": false,
+                "bio_thresholds": {"p1": 81.5},
+                "night": {"enabled": false, "from": "23:00", "to": "08:00", "voice": 35, "bright": 5, "speaker": 8},
+                "modes": {"clock": false, "brightness": 30, "dnd": false, "from": "23:00", "to": "07:00",
+                          "clock_in_dnd": false, "lock_buttons": true, "offline_speech": true, "alice_confirmations": false},
+                "dns_servers": "", "dns_mode": "auto", "local_domain": "",
+                "lan_only": false, "home_via": "alice", "home_use": {"yandex": false},
+                "mic_gain_db": 20, "volume": 30
+            },
+            "vpn": {"openai": true},
+            "vpn_auto_switch": false
+        })
+    }
+
+    #[test]
+    fn patch_contains_only_transferable_differences_and_keeps_slave_hardware() {
+        let p = build_patch(&master(), &slave_state(), true, true, None);
+        let core = p.core.as_object().unwrap();
+        // железо мастера не попадает
+        for k in ["mic_gain_db", "volume", "wake_sensitivity"] {
+            assert!(!core.contains_key(k), "{k}");
+        }
+        // равное не шлётся
+        for k in ["wake_enabled", "timezone", "follow_up_s", "voice_error_alice", "alarm_prep"] {
+            assert!(!core.contains_key(k), "{k}");
+        }
+        // различающееся шлётся
+        assert_eq!(core["city"], json!("Москва"));
+        assert_eq!(core["voice_barge_in"], json!(false));
+        assert_eq!(core["end_chime"], json!(true));
+        assert_eq!(core["wake_check"], json!(false));
+        assert_eq!(core["music_source"], json!("navidrome"));
+        assert_eq!(core["counteractivation_enabled"], json!(false));
+        assert_eq!(core["radio"], json!(true));
+        assert_eq!(core["memory"], json!({"separate": true, "model": "x"}));
+        assert_eq!(p.memory_sent, Some(json!({"separate": true, "model": "x"})));
+        // night: мастер приносит enabled/from/to, слейв сохраняет voice/bright/speaker
+        assert_eq!(core["night"], json!({"enabled": true, "from": "23:30", "to": "07:30", "voice": 35, "bright": 5, "speaker": 8}));
+        // modes: мастер приносит dnd/from/to/clock_in_dnd/offline_speech/alice_confirmations,
+        // слейв сохраняет clock/brightness/lock_buttons
+        assert_eq!(
+            core["modes"],
+            json!({"clock": false, "brightness": 30, "dnd": true, "from": "22:00", "to": "08:00",
+                   "clock_in_dnd": true, "lock_buttons": true, "offline_speech": false, "alice_confirmations": true})
+        );
+        // сеть
+        assert_eq!(core["dns_servers"], json!("1.1.1.1"));
+        assert_eq!(core["dns_mode"], json!("custom"));
+        assert_eq!(core["local_domain"], json!("home"));
+        assert_eq!(core["lan_only"], json!(true));
+        assert_eq!(core["home_via"], json!("jarvis"));
+        assert_eq!(core["home_use"], json!({"yandex": true}));
+        assert_eq!(core["vpn"], json!({"openai": false}));
+        assert_eq!(core["vpn_auto_switch"], json!(true));
+        // bio — отдельно
+        assert_eq!(p.bio, Some(json!({"p1": 80.0})));
+        assert!(!core.contains_key("bio_thresholds"));
+    }
+
+    #[test]
+    fn matching_state_produces_empty_patch_and_memory_cache_skips_repeat() {
+        let m = master();
+        let mut s = slave_state();
+        // приведём слейв к мастеру
+        s["settings"]["voice_barge_in"] = json!(false);
+        s["settings"]["end_chime"] = json!(true);
+        s["settings"]["wake_check"] = json!(false);
+        s["settings"]["city"] = json!("Москва");
+        s["settings"]["music_source"] = json!("navidrome");
+        s["settings"]["counteractivation_enabled"] = json!(false);
+        s["settings"]["radio"] = json!(true);
+        s["settings"]["bio_thresholds"] = json!({"p1": 80.0});
+        s["settings"]["night"] = json!({"enabled": true, "from": "23:30", "to": "07:30", "voice": 35, "bright": 5, "speaker": 8});
+        s["settings"]["modes"] = json!({"clock": false, "brightness": 30, "dnd": true, "from": "22:00", "to": "08:00",
+            "clock_in_dnd": true, "lock_buttons": true, "offline_speech": false, "alice_confirmations": true});
+        s["settings"]["dns_servers"] = json!("1.1.1.1");
+        s["settings"]["dns_mode"] = json!("custom");
+        s["settings"]["local_domain"] = json!("home");
+        s["settings"]["lan_only"] = json!(true);
+        s["settings"]["home_via"] = json!("jarvis");
+        s["settings"]["home_use"] = json!({"yandex": true});
+        s["vpn"] = json!({"openai": false});
+        s["vpn_auto_switch"] = json!(true);
+        // память уже отправляли ранее — повторно не шлём
+        let p = build_patch(&m, &s, true, true, Some(&json!({"separate": true, "model": "x"})));
+        assert_eq!(p.core, json!({}), "patch: {}", p.core);
+        assert!(p.bio.is_none());
+        assert!(p.memory_sent.is_none());
+        // без кеша память отправится один раз
+        let p = build_patch(&m, &s, true, true, None);
+        assert_eq!(p.core, json!({"memory": {"separate": true, "model": "x"}}));
+    }
+
+    #[test]
+    fn groups_can_be_disabled() {
+        let p = build_patch(&master(), &slave_state(), false, false, None);
+        assert_eq!(p.core, json!({}));
+        let p = build_patch(&master(), &slave_state(), true, false, Some(&json!({"separate": true, "model": "x"})));
+        assert!(p.core.get("dns_servers").is_none());
+        assert!(p.core.get("city").is_some());
+    }
+
+    #[test]
+    fn dns_effective_modes() {
+        assert_eq!(compute_dns_effective("", ""), "auto");
+        assert_eq!(compute_dns_effective("", "1.1.1.1"), "custom");
+        assert_eq!(compute_dns_effective("DHCP", "1.1.1.1"), "dhcp");
+    }
+}
