@@ -233,17 +233,22 @@ impl Client {
         self.call(Method::POST, &format!("/api/plugins/{}/settings", enc(id)), &Body::Json(values.clone())).await.map(|_| ())
     }
 
-    pub async fn catalog_install(&self, id: &str, update: bool) -> Result<Value, String> {
-        self.call(
-            Method::POST,
-            "/api/plugins/install",
-            &Body::Json(json!({ "id": id, "repo": "", "expected_version": "", "update": update })),
-        )
-        .await
+    /// `approved` — SHA-256 архива из ответа `consent`, пусто — первый запрос.
+    pub async fn catalog_install(&self, id: &str, repo: &str, update: bool, approved: &str) -> Result<Value, String> {
+        let mut body = json!({ "id": id, "repo": repo, "expected_version": "", "update": update });
+        if !approved.is_empty() {
+            body["approved"] = json!(approved);
+        }
+        self.call(Method::POST, "/api/plugins/install", &Body::Json(body)).await
     }
 
-    pub async fn upload_plugin(&self, zip: Vec<u8>) -> Result<Value, String> {
-        self.call(Method::POST, "/api/plugins/upload", &Body::Bytes(zip)).await
+    pub async fn upload_plugin(&self, zip: &[u8], approved: &str) -> Result<Value, String> {
+        let path = if approved.is_empty() {
+            "/api/plugins/upload".to_string()
+        } else {
+            format!("/api/plugins/upload?approved={}", enc(approved))
+        };
+        self.call(Method::POST, &path, &Body::Bytes(zip.to_vec())).await
     }
 
     pub async fn backup(&self) -> Result<Vec<u8>, String> {

@@ -49,6 +49,18 @@ pub fn mask_password(pw: &str) -> String {
     }
 }
 
+/// Репозиторий для установки из каталога: пусто — официальный (по id),
+/// иначе community-репозиторий вида `owner/name` из source плагина мастера.
+pub fn catalog_repo(official: bool, source: &str) -> String {
+    if official {
+        return String::new();
+    }
+    let s = source.trim();
+    let valid = s.split_once('/').is_some_and(|(o, n)| !o.is_empty() && !n.is_empty())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'));
+    if valid { s.to_string() } else { String::new() }
+}
+
 /// Что делать с плагином мастера на слейве.
 /// `installed_version` — версия плагина на слейве (None — не установлен).
 pub fn decide(
@@ -168,6 +180,16 @@ pub fn build_plugin_zip(dir: &Path) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_repo_uses_community_source_only() {
+        assert_eq!(catalog_repo(true, "xpoh697/yajarvis-plugin-music-assistant"), "");
+        assert_eq!(catalog_repo(false, "xpoh697/yajarvis-plugin-music-assistant"), "xpoh697/yajarvis-plugin-music-assistant");
+        assert_eq!(catalog_repo(false, "file"), "");
+        assert_eq!(catalog_repo(false, "core"), "");
+        assert_eq!(catalog_repo(false, ""), "");
+        assert_eq!(catalog_repo(false, "bad name/repo"), "");
+    }
 
     #[test]
     fn versions_and_fork_detection() {

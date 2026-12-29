@@ -498,24 +498,30 @@ impl Runtime {
             }
             let version = manifest.get("version").and_then(Value::as_str).unwrap_or("0.0.0");
             let arch = manifest.get("arch").and_then(Value::as_str).unwrap_or("");
+            let source = st.get("source").and_then(Value::as_str).unwrap_or("");
+            let official = st.get("official").and_then(Value::as_bool).unwrap_or(false);
+            let repo = plugins::catalog_repo(official, source);
             let slave_entry = installed.get(id);
             let installed_ver = slave_entry.and_then(|e| e.get("version")).and_then(Value::as_str);
             let step = plugins::decide(kind, arch, version, installed_ver, slave_arch, fork);
+            if step != plugins::Step::Nothing {
+                log!("плагин {id}: kind={kind} arch={arch}/{slave_arch} repo={repo:?} -> {step:?}");
+            }
             let master_enabled = st.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let mut freshly = false;
 
             match step {
                 plugins::Step::Nothing => {}
                 plugins::Step::Upload => match plugins::build_plugin_zip(&dir) {
-                    Ok(zip) => match c.upload_plugin(zip).await {
-                        Ok(_) => {
+                    Ok(zip) => match upload_with_consent(c, &zip).await {
+                        Ok(resp) => {
                             notes.push(format!("плагин {id}"));
-                            freshly = true;
+                            freshly = resp.get("changed").and_then(Value::as_bool).unwrap_or(true);
                         }
-                        Err(e) => match c.catalog_install(id, installed_ver.is_some()).await {
-                            Ok(_) => {
+                        Err(e) => match catalog_with_consent(c, id, &repo, installed_ver.is_some()).await {
+                            Ok(resp) => {
                                 notes.push(format!("плагин {id} (каталог)"));
-                                freshly = true;
+                                freshly = resp.get("changed").and_then(Value::as_bool).unwrap_or(true);
                             }
                             Err(e2) => errors.push(format!(
                                 "плагин {id}: загрузка — {}, каталог — {}",
@@ -526,10 +532,10 @@ impl Runtime {
                     },
                     Err(e) => errors.push(format!("плагин {id}: архив — {}", clip(&e, 60))),
                 },
-                plugins::Step::Catalog { update } => match c.catalog_install(id, update).await {
-                    Ok(_) => {
+                plugins::Step::Catalog { update } => match catalog_with_consent(c, id, &repo, update).await {
+                    Ok(resp) => {
                         notes.push(format!("плагин {id} (каталог)"));
-                        freshly = true;
+                        freshly = resp.get("changed").and_then(Value::as_bool).unwrap_or(true);
                     }
                     Err(e) => errors.push(format!(
                         "плагин {id}: нет в каталоге или ошибка ({}) — поставьте вручную",
@@ -1022,6 +1028,31 @@ impl Runtime {
         }
         json!({ "message": "Неизвестный шаг." })
     }
+}
+
+/// 0.11.9+: установка просит подтверждение (`consent.archive`) — повторяем с ним.
+async fn upload_with_consent(c: &Client, zip: &[u8]) -> Result<Value, String> {
+    let first = c.upload_plugin(zip, "").await?;
+    if let Some(archive) = first.pointer("/consent/archive").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let second = c.upload_plugin(zip, archive).await?;
+        if second.get("consent").is_some() {
+            return Err("нужно подтверждение в панели слейва".into());
+        }
+        return Ok(second);
+    }
+    Ok(first)
+}
+
+async fn catalog_with_consent(c: &Client, id: &str, repo: &str, update: bool) -> Result<Value, String> {
+    let first = c.catalog_install(id, repo, update, "").await?;
+    if let Some(archive) = first.pointer("/consent/archive").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        let second = c.catalog_install(id, repo, update, archive).await?;
+        if second.get("consent").is_some() {
+            return Err("нужно подтверждение в панели слейва".into());
+        }
+        return Ok(second);
+    }
+    Ok(first)
 }
 
 async fn run_limited(fut: impl Future<Output = String> + Send + 'static) -> String {
