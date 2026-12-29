@@ -7,6 +7,7 @@
     python3 tools/package.py
 """
 
+import hashlib
 import json
 import os
 import struct
@@ -40,3 +41,14 @@ for arch, target, machine in ARCHES:
 
     with zipfile.ZipFile(out) as z:
         print("zip:", out, os.path.getsize(out), "байт;", z.namelist())
+
+sums = []
+for arch, _, _ in ARCHES:
+    path = os.path.join(ROOT, "dist", f"jarvis-plugin-{arch}.zip")
+    with open(path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    sums.append(f"{digest}  jarvis-plugin-{arch}.zip")
+sums_path = os.path.join(ROOT, "dist", "SHA256SUMS")
+with open(sums_path, "w", encoding="ascii", newline="\n") as f:
+    f.write("\n".join(sums) + "\n")
+print("sums:", sums_path)
