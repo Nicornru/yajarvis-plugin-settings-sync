@@ -1,4 +1,4 @@
-//! Поиск колонок Jarvis в локальной сети по mDNS.
+//! Поиск колонок YaJarvis в локальной сети по mDNS.
 //! Колонки анонсируют `YaJarvis[-<метка>]._http._tcp.local` с A/SRV/TXT
 //! (model, version, path=/). Запрос шлём с эфемерного порта — ядро отвечает
 //! unicast'ом прямо на него (legacy-режим mDNS в mdns.rs ядра).

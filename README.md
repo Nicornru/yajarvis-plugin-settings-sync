@@ -1,4 +1,4 @@
-# settings-sync — плагин синхронизации колонок Jarvis
+# settings-sync — плагин синхронизации колонок YaJarvis
 
 Rust-плагин (`kind: "rust"`, архивы `arm64` и `armv7`), который ставится **только на
 колонку-мастер** и держит остальные колонки дома синхронными по ней:
@@ -107,7 +107,7 @@ python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7,android-arm64
 - `src/plugins.rs` — матрица пушей плагинов, патч настроек с паролями, zip пакета.
 - `src/backup.rs` — разбор бэкапа, merge ключей, минимальный backup-zip.
 - `src/store.rs` — `slaves.json` и кеш `applied.json` (память).
-- `src/discover.rs` — mDNS-поиск колонок Jarvis в локальной сети.
+- `src/discover.rs` — mDNS-поиск колонок YaJarvis в локальной сети.
 - `tools/smoke.py` — интеграционный смоук: бинарник + фейковая колонка по HTTP
   (добавление слейва, синк, идемпотентность, ключи). Запуск: `python3 tools/smoke.py`.
 
