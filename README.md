@@ -38,9 +38,10 @@ Rust-плагин (`kind: "rust"`, arch `arm64`), который ставитс�
 
 ## Установка
 
-Готовый архив — в [Releases](../../releases) (`settings-sync-arm64.zip`).
+Готовый архив — в [Releases](../../releases): `jarvis-plugin-arm64.zip` (Миди, Станция 3)
+или `jarvis-plugin-armv7.zip` (Мини 1). Архивы собираются GitHub Actions при пуше тега `v*`.
 
-1. На колонке-мастере (arm64): панель → Плагины → загрузить `settings-sync-arm64.zip`.
+1. На колонке-мастере: панель → Плагины → загрузить архив своей архитектуры.
 2. Карточка плагина → «Добавить слейв» → IP (или IP:порт), имя, пароль панели слейва.
    Список слейвов и пароли хранятся в `data/slaves.json` (0600) в каталоге плагина.
 3. «Проверить связь», затем «Синхронизировать сейчас» (дальше — само каждые `interval_s`).
@@ -49,11 +50,16 @@ Rust-плагин (`kind: "rust"`, arch `arm64`), который ставитс�
 Сборка из исходников (WSL/Linux, `jarvis-plugin-sdk` тянется из `newfpv/YaJarvis`):
 
 ```bash
-rustup target add aarch64-unknown-linux-musl
+rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
 cargo test
 cargo build --release --target aarch64-unknown-linux-musl
-python3 tools/package.py     # → dist/settings-sync-arm64.zip
+cargo build --release --target armv7-unknown-linux-musleabihf
+python3 tools/package.py     # → dist/jarvis-plugin-{arm64,armv7}.zip
 ```
+
+Автоустановка через API панели (пароль панели читается из файла):
+`python3 tools/install.py --host http://<мастер>:8080 --zip dist/jarvis-plugin-arm64.zip --password-file <файл>`
+(на 0.11.9+ скрипт сам проходит шаг согласия владельца).
 
 Настройки плагина: интервал (300–86400 с, по умолчанию 900) и тумблеры групп
 (общие / характеры / плагины / сеть).
