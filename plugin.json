@@ -1,7 +1,7 @@
 {
   "id": "settings-sync",
   "name": "Синхронизация настроек",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Держит остальные колонки дома в соответствии с этой колонкой-мастером: общие настройки, характеры и плагины. Ключи и токены переносятся только по кнопке.",
   "author": "Nicornru",
   "kind": "rust",
@@ -10,7 +10,8 @@
   "api": 1,
   "category": "system",
   "icon": "refresh",
-  "min_core": "0.11.6",
+  "min_core": "0.11.9",
+  "live_page": true,
   "settings": [
     {
       "key": "interval_min",
@@ -48,6 +49,27 @@
       "type": "bool",
       "hint": "DNS, локальный домен, доступ только из LAN, «через VPN» и флаги VPN.",
       "default": true
+    },
+    {
+      "key": "exclude",
+      "label": "Исключения",
+      "type": "table",
+      "hint": "Что оставить как есть на слейвах: плагин не ставим и не обновляем, настройку не переносим. Выбор — из установленных плагинов и настроек этой колонки.",
+      "add_label": "Добавить исключение",
+      "item_label": "Исключение",
+      "max_items": 100,
+      "reorder": false,
+      "columns": [
+        { "key": "what", "label": "Что не синхронизировать" }
+      ],
+      "fields": [
+        {
+          "key": "what",
+          "label": "Плагин или настройка",
+          "type": "select"
+        }
+      ],
+      "default": []
     }
   ],
   "actions": [
@@ -56,7 +78,6 @@
     { "id": "keys", "label": "Перенести ключи" },
     { "id": "discover", "label": "Найти колонки в сети" },
     { "id": "add-slave", "label": "Добавить слейв вручную" },
-    { "id": "remove-slave", "label": "Убрать слейв" },
-    { "id": "exclude", "label": "Исключения" }
+    { "id": "remove-slave", "label": "Убрать слейв" }
   ]
 }

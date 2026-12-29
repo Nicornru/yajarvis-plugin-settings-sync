@@ -37,10 +37,20 @@ impl Exclude {
     }
 
     pub fn from_settings(s: &Map<String, Value>) -> Self {
-        s.get("exclude")
-            .and_then(Value::as_array)
-            .map(|rows| Self::from_rows(rows))
-            .unwrap_or_default()
+        let mut ex = Self::default();
+        for row in s.get("exclude").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(what) = row.get("what").and_then(Value::as_str) {
+                if let Some((kind, value)) = what.split_once(':') {
+                    ex.add(kind, value);
+                }
+            } else if let Some(rows) = row.as_object() {
+                // старая таблица kind/value (до 1.2.1)
+                let kind = rows.get("kind").and_then(Value::as_str).unwrap_or("");
+                let value = rows.get("value").and_then(Value::as_str).unwrap_or("");
+                ex.add(kind, value);
+            }
+        }
+        ex
     }
 
     pub fn add(&mut self, kind: &str, value: &str) -> bool {
@@ -603,6 +613,21 @@ mod tests {
         assert!(choices.iter().any(|(k, _)| k == "night.from"));
         assert_eq!(setting_label("CITY"), "Город");
         assert_eq!(setting_label("custom_unknown"), "custom_unknown");
+
+        // новая таблица Настроек: {what: "plugin:<id>" | "setting:<key>"} + legacy kind/value
+        let ex = Exclude::from_settings(
+            json!({"exclude": [
+                {"what": "plugin:weather"},
+                {"what": "setting:night.from"},
+                {"kind": "Настройка", "value": "city"},
+                {"what": "мусор"}
+            ]})
+            .as_object()
+            .unwrap(),
+        );
+        assert!(ex.skips_plugin("weather"));
+        assert!(ex.skips("night.from"));
+        assert!(ex.skips("city"));
     }
 
     #[test]

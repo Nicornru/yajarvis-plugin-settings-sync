@@ -65,7 +65,7 @@ impl Config {
             sync_profiles: flag("sync_profiles"),
             sync_plugins: flag("sync_plugins"),
             sync_network: flag("sync_network"),
-            exclude: fields::Exclude::default(),
+            exclude: fields::Exclude::from_settings(s),
         }
     }
 }
@@ -103,8 +103,7 @@ impl Runtime {
         let data_root = find_data_root(&dir);
         let applied = store::load_applied(&dir);
         let slaves = store::load_slaves(&dir);
-        let mut cfg = Config::from_settings(settings);
-        cfg.exclude = store::load_exclude(&dir, settings);
+        let cfg = Config::from_settings(settings);
         Self {
             dir,
             data_root,
@@ -840,6 +839,10 @@ impl Runtime {
     }
 
     fn exclude_add_options(&self, current: &fields::Exclude) -> Vec<Value> {
+        self.exclude_options(current, 100)
+    }
+
+    fn exclude_options(&self, current: &fields::Exclude, limit: usize) -> Vec<Value> {
         let mut out = Vec::new();
         let mut plugins: Vec<(String, String)> = Vec::new();
         if let Some(root) = self.data_root.as_deref() {
@@ -881,8 +884,30 @@ impl Runtime {
             let text = format!("Настройка · {label} ({key})");
             out.push(json!({"value": format!("setting:{key}"), "label": option_label(text)}));
         }
-        out.truncate(100);
+        out.truncate(limit);
         out
+    }
+
+    /// live_page: динамические варианты для select внутри таблицы `exclude` в «Настройках».
+    fn page_render(&self, params: &Value) -> Value {
+        let mut options = self.exclude_options(&fields::Exclude::default(), 500);
+        let mut have: HashSet<String> =
+            options.iter().filter_map(|o| o.get("value").and_then(Value::as_str).map(str::to_owned)).collect();
+        if let Some(rows) = params.get("values").and_then(|v| v.get("exclude")).and_then(Value::as_array) {
+            for row in rows {
+                let Some(what) = row.get("what").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+                if !have.insert(what.to_string()) {
+                    continue;
+                }
+                let text = match what.split_once(':') {
+                    Some(("plugin", id)) => format!("Плагин · {id}"),
+                    Some(("setting", key)) => format!("Настройка · {} ({key})", fields::setting_label(key)),
+                    _ => what.to_string(),
+                };
+                options.push(json!({"value": what, "label": option_label(text)}));
+            }
+        }
+        json!({"fields": {"exclude": {"fields": {"what": {"options": options}}}}})
     }
 
     fn exclude_remove_options(current: &fields::Exclude) -> Vec<Value> {
@@ -1224,9 +1249,7 @@ struct SyncPlugin {
 
 impl Plugin for SyncPlugin {
     fn configure(&self, settings: Map<String, Value>) {
-        let mut next = Config::from_settings(&settings);
-        next.exclude = self.rt.cfg.read().unwrap().exclude.clone();
-        *self.rt.cfg.write().unwrap() = next;
+        *self.rt.cfg.write().unwrap() = Config::from_settings(&settings);
         log!("настройки обновлены: интервал {} мин", self.rt.cfg.read().unwrap().interval_min);
     }
 
@@ -1236,6 +1259,7 @@ impl Plugin for SyncPlugin {
         Box::pin(async move {
             match method.as_str() {
                 "panel.action" => rt.handle_action(&params).await,
+                "panel.page.render" => Ok(rt.page_render(&params)),
                 _ => Ok(Value::Null),
             }
         })
